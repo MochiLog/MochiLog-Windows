@@ -1,4 +1,4 @@
 pip==26.3
-pymobiledevice3==11.59.0
-nuitka==4.3.5
+pymobiledevice3==11.69.1
+nuitka==4.4.1
 ordered-set==4.1.0
