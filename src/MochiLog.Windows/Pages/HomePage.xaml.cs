@@ -12,11 +12,22 @@ public sealed class DeviceListRow
 {
     public string Name { get; }
     public string Model { get; }
+    public string DeviceGlyph { get; }
     public string BadgeText { get; }
     public string BadgeGlyph { get; }
-    public SolidColorBrush AccentBrush { get; }
-    public SolidColorBrush BadgeBackground { get; }
+    public Brush AccentBrush { get; }
+    public Brush BadgeBackground { get; }
     public string Key { get; }
+
+    public static string BuildKey(ConnectedDevice device) =>
+        $"{device.Udid}|{device.Name}|{device.Model}|{device.UsbConnected}|{device.UsbTrusted}";
+
+    private static Brush ResolveBrush(string resourceKey, Windows.UI.Color fallback, double opacity = 1.0)
+    {
+        if (Application.Current.Resources.TryGetValue(resourceKey, out var resource) && resource is Brush brush)
+            return brush;
+        return new SolidColorBrush(fallback) { Opacity = opacity };
+    }
 
     public DeviceListRow(ConnectedDevice device)
     {
@@ -24,6 +35,9 @@ public sealed class DeviceListRow
         Model = string.IsNullOrWhiteSpace(device.Model)
             ? UiText.Get("win_model_unknown")
             : device.Model;
+        DeviceGlyph = device.Model.StartsWith("iPad", StringComparison.OrdinalIgnoreCase)
+            ? "\uE70A"
+            : "\uE8EA";
         var needsTrust = device.UsbConnected && !device.UsbTrusted;
         BadgeText = UiText.Get(
             needsTrust ? "win_badge_trust_needed"
@@ -34,14 +48,22 @@ public sealed class DeviceListRow
             needsTrust ? "\uE7BA"
             : device.UsbConnected ? "\uE73E"
             : "\uE701";
-        var color =
-            needsTrust ? Microsoft.UI.Colors.Orange
-            : device.UsbConnected ? Microsoft.UI.Colors.LimeGreen
-            : Microsoft.UI.Colors.DodgerBlue;
-        AccentBrush = new SolidColorBrush(color);
-        BadgeBackground = new SolidColorBrush(color) { Opacity = 0.14 };
-        Key =
-            $"{device.Udid}|{device.Name}|{device.Model}|{device.UsbConnected}|{device.UsbTrusted}";
+        if (needsTrust)
+        {
+            AccentBrush = ResolveBrush("CompanionWarningAccentBrush", Microsoft.UI.Colors.Orange);
+            BadgeBackground = ResolveBrush("CompanionWarningBadgeBackground", Microsoft.UI.Colors.Orange, 0.14);
+        }
+        else if (device.UsbConnected)
+        {
+            AccentBrush = ResolveBrush("CompanionSuccessAccentBrush", Microsoft.UI.Colors.LimeGreen);
+            BadgeBackground = ResolveBrush("CompanionSuccessBadgeBackground", Microsoft.UI.Colors.LimeGreen, 0.14);
+        }
+        else
+        {
+            AccentBrush = ResolveBrush("CompanionInfoAccentBrush", Microsoft.UI.Colors.DodgerBlue);
+            BadgeBackground = ResolveBrush("CompanionInfoBadgeBackground", Microsoft.UI.Colors.DodgerBlue, 0.14);
+        }
+        Key = BuildKey(device);
     }
 }
 
@@ -50,6 +72,9 @@ public sealed partial class HomePage : Page
     private readonly CompanionRuntime _runtime = CompanionRuntime.Shared;
     private ConnectedDevice? _usbDevice;
     private string? _selectedUdid;
+    private bool _loaded;
+    private int _renderQueued;
+    private string[] _lastAvailableKeys = [];
 
     public HomePage()
     {
@@ -103,19 +128,42 @@ public sealed partial class HomePage : Page
                 PairedList.SelectedIndex >= 0
                 && PairedList.SelectedIndex < _runtime.State.Phones.Count;
         };
+        ActualThemeChanged += (_, _) =>
+        {
+            _lastAvailableKeys = [];
+            if (_loaded)
+                Render();
+        };
         Loaded += (_, _) =>
         {
+            _loaded = true;
             _runtime.Changed += RuntimeChanged;
             Render();
             _ = CheckAppleSoftwareAsync();
         };
         Unloaded += (_, _) =>
         {
+            _loaded = false;
             _runtime.Changed -= RuntimeChanged;
+            Interlocked.Exchange(ref _renderQueued, 0);
         };
     }
 
-    private void RuntimeChanged() => DispatcherQueue.TryEnqueue(Render);
+    /// <summary>高頻度なランタイム通知を UI スレッド 1 回の再描画へ合流させる。</summary>
+    private void RuntimeChanged()
+    {
+        if (!_loaded || Interlocked.Exchange(ref _renderQueued, 1) != 0)
+            return;
+        if (
+            !DispatcherQueue.TryEnqueue(() =>
+            {
+                Interlocked.Exchange(ref _renderQueued, 0);
+                if (_loaded)
+                    Render();
+            })
+        )
+            Interlocked.Exchange(ref _renderQueued, 0);
+    }
 
     private async void LegacyMobileClicked(object sender, RoutedEventArgs args) =>
         await Windows.System.Launcher.LaunchUriAsync(
@@ -210,23 +258,28 @@ public sealed partial class HomePage : Page
             : "\uE73E";
         StatusText.Text = _runtime.Status;
         CollectionText.Text = _runtime.CollectionStatus;
-        var available = _runtime.Available.Select(device => new DeviceListRow(device)).ToArray();
-        DeviceList.Visibility = available.Length == 0 ? Visibility.Collapsed : Visibility.Visible;
+        var currentDevices = _runtime.Available;
+        var availableKeys = currentDevices.Select(DeviceListRow.BuildKey).ToArray();
+        DeviceList.Visibility = availableKeys.Length == 0 ? Visibility.Collapsed : Visibility.Visible;
         DeviceEmptyPanel.Visibility =
-            available.Length == 0 ? Visibility.Visible : Visibility.Collapsed;
-        if (
-            DeviceList.ItemsSource is not DeviceListRow[] currentAvailable
-            || !currentAvailable
-                .Select(row => row.Key)
-                .SequenceEqual(available.Select(row => row.Key))
-        )
+            availableKeys.Length == 0 ? Visibility.Visible : Visibility.Collapsed;
+        if (!_lastAvailableKeys.SequenceEqual(availableKeys) || DeviceList.ItemsSource is null)
         {
-            DeviceList.ItemsSource = available;
-            if (available.Length == 1)
-                _selectedUdid = _runtime.Available[0].Udid;
-            var selected = _runtime
-                .Available.ToList()
-                .FindIndex(device => device.Udid == _selectedUdid);
+            _lastAvailableKeys = availableKeys;
+            DeviceList.ItemsSource = currentDevices
+                .Select(device => new DeviceListRow(device))
+                .ToArray();
+            if (currentDevices.Count == 1)
+                _selectedUdid = currentDevices[0].Udid;
+            var selected = -1;
+            for (var index = 0; index < currentDevices.Count; index++)
+            {
+                if (currentDevices[index].Udid == _selectedUdid)
+                {
+                    selected = index;
+                    break;
+                }
+            }
             if (selected >= 0)
                 DeviceList.SelectedIndex = selected;
         }
@@ -385,7 +438,7 @@ public sealed partial class HomePage : Page
             memory.Seek(0);
             var image = new BitmapImage();
             await image.SetSourceAsync(memory);
-            var detail = new StackPanel { Spacing = 12 };
+            var detail = new StackPanel { Spacing = 14 };
             detail.Children.Add(
                 new TextBlock
                 {
@@ -394,15 +447,30 @@ public sealed partial class HomePage : Page
                 }
             );
             detail.Children.Add(
-                new Image
+                new Border
                 {
-                    Source = image,
-                    Width = 280,
-                    Height = 280,
+                    Background = new SolidColorBrush(Microsoft.UI.Colors.White),
+                    CornerRadius = new CornerRadius(12),
+                    Padding = new Thickness(12),
+                    HorizontalAlignment = HorizontalAlignment.Center,
+                    Child = new Image
+                    {
+                        Source = image,
+                        Width = 260,
+                        Height = 260,
+                    },
                 }
             );
             detail.Children.Add(
-                new TextBlock { Text = UiText.Format("win_code", invite.Code), FontSize = 24 }
+                new TextBlock
+                {
+                    Text = UiText.Format("win_code", invite.Code),
+                    FontSize = 24,
+                    FontWeight = Microsoft.UI.Text.FontWeights.SemiBold,
+                    FontFamily = new FontFamily("Cascadia Mono, Consolas"),
+                    HorizontalAlignment = HorizontalAlignment.Center,
+                    IsTextSelectionEnabled = true,
+                }
             );
             var dialog = new ContentDialog
             {

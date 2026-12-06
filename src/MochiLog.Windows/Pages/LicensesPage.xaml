@@ -21,18 +21,28 @@
             />
             <Grid Grid.Row="1" ColumnSpacing="14">
                 <Grid.ColumnDefinitions>
-                    <ColumnDefinition Width="250" />
+                    <ColumnDefinition Width="260" />
                     <ColumnDefinition Width="*" />
                 </Grid.ColumnDefinitions>
-                <ListView x:Name="DocumentList" SelectionChanged="DocumentChanged" />
-                <TextBox
-                    x:Name="DocumentText"
+                <Border Style="{StaticResource CompanionInsetSurfaceStyle}" Padding="4">
+                    <ListView x:Name="DocumentList" SelectionChanged="DocumentChanged" />
+                </Border>
+                <Border
                     Grid.Column="1"
-                    IsReadOnly="True"
-                    AcceptsReturn="True"
-                    TextWrapping="Wrap"
-                    FontFamily="Consolas"
-                />
+                    Style="{StaticResource CompanionInsetSurfaceStyle}"
+                    Padding="2"
+                >
+                    <TextBox
+                        x:Name="DocumentText"
+                        IsReadOnly="True"
+                        AcceptsReturn="True"
+                        TextWrapping="Wrap"
+                        BorderThickness="0"
+                        Background="Transparent"
+                        FontFamily="Cascadia Mono, Consolas"
+                        ScrollViewer.VerticalScrollBarVisibility="Auto"
+                    />
+                </Border>
             </Grid>
         </Grid>
     </Grid>

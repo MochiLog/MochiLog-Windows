@@ -1,5 +1,6 @@
 using System.Collections.Concurrent;
 using System.Globalization;
+using System.Runtime.CompilerServices;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
@@ -18,23 +19,24 @@ public sealed record RawBatteryField(
     public string Group => Path.Length > 1 ? Path[0] : "";
     public string Label => string.Join(" › ", Path.Length > 1 ? Path.Skip(1) : Path);
 
+    private static readonly HashSet<string> ValidKinds = new(StringComparer.Ordinal)
+    {
+        "null",
+        "boolean",
+        "number",
+        "string",
+        "data",
+        "date",
+        "dictionary",
+        "array",
+    };
+
     public static RawBatteryField[] Decode(string text, string revision)
     {
         var bytes = Encoding.UTF8.GetBytes(text);
         if (bytes.Length > 262144 || Convert.ToHexStringLower(SHA256.HashData(bytes)) != revision)
             throw new InvalidDataException();
-        var fields = JsonSerializer.Deserialize<RawBatteryField[]>(text) ?? [];
-        var kinds = new[]
-        {
-            "null",
-            "boolean",
-            "number",
-            "string",
-            "data",
-            "date",
-            "dictionary",
-            "array",
-        };
+        var fields = JsonSerializer.Deserialize<RawBatteryField[]>(bytes) ?? [];
         if (
             fields.Length is 0 or > 10000
             || fields.Any(f =>
@@ -42,7 +44,8 @@ public sealed record RawBatteryField(
                 || f.Path is null
                 || f.Path.Length is 0 or > 32
                 || f.Path.Any(p => p is null || p.Length > 512)
-                || !kinds.Contains(f.Kind)
+                || f.Kind is null
+                || !ValidKinds.Contains(f.Kind)
                 || f.Value is null
                 || Encoding.UTF8.GetByteCount(f.Value) > 524288
             )
@@ -161,7 +164,7 @@ public static class BatteryPresentation
             .Select(key =>
             {
                 if (
-                    fields.FirstOrDefault(f => f.Path.SequenceEqual(new[] { key })) is { } field
+                    fields.FirstOrDefault(f => f.Path.Length == 1 && f.Path[0] == key) is { } field
                     && Primary(field) is { } row
                 )
                     return row;
@@ -181,7 +184,8 @@ public static class BatteryPresentation
             if (key == "IsCharging" && charging is not null)
                 rows.Add(new(key, charging.Value ? "true" : "false", "boolean"));
             else if (
-                fields.FirstOrDefault(field => field.Path.SequenceEqual(new[] { key })) is { } field
+                fields.FirstOrDefault(field => field.Path.Length == 1 && field.Path[0] == key)
+                    is { } field
                 && Extra(field) is { } row
             )
                 rows.Add(row);
@@ -216,10 +220,18 @@ public sealed record LiveBatterySnapshot(
     string? DetailsRevision = null
 )
 {
+    /// <summary>record の等価性・with 式に影響を与えずに検証済みフィールド配列をキャッシュする。</summary>
+    private static readonly ConditionalWeakTable<LiveBatterySnapshot, RawBatteryField[]> FieldsCache =
+        new();
+
     public RawBatteryField[] Fields =>
-        DetailsJSON is not null && DetailsRevision is not null
-            ? RawBatteryField.Decode(DetailsJSON, DetailsRevision)
-            : [];
+        FieldsCache.GetValue(
+            this,
+            static snapshot =>
+                snapshot.DetailsJSON is not null && snapshot.DetailsRevision is not null
+                    ? RawBatteryField.Decode(snapshot.DetailsJSON, snapshot.DetailsRevision)
+                    : []
+        );
 
     public static LiveBatterySnapshot Parse(string text)
     {
@@ -284,8 +296,9 @@ public sealed record LiveBatterySnapshot(
         }
         var details = OptionalString(root, "detailsJSON");
         var detailsRevision = OptionalString(root, "detailsRevision");
+        RawBatteryField[]? decodedFields = null;
         if (details is not null && detailsRevision is not null)
-            _ = RawBatteryField.Decode(details, detailsRevision);
+            decodedFields = RawBatteryField.Decode(details, detailsRevision);
         else if (details is not null || detailsRevision is not null)
             throw new InvalidDataException();
         if (!values.Keys.Any(key => key != "CurrentCapacity") && details is null)
@@ -298,7 +311,16 @@ public sealed record LiveBatterySnapshot(
             && flag.ValueKind is JsonValueKind.True or JsonValueKind.False
                 ? flag.GetBoolean()
                 : null;
-        return new(values, revision, acquired, charging, details, detailsRevision);
+        var snapshot = new LiveBatterySnapshot(
+            values,
+            revision,
+            acquired,
+            charging,
+            details,
+            detailsRevision
+        );
+        FieldsCache.AddOrUpdate(snapshot, decodedFields ?? []);
+        return snapshot;
     }
 
     // The helper only fetches and encodes a plist. Interpretation and hashes are native.
@@ -388,9 +410,10 @@ public sealed record LiveBatterySnapshot(
         foreach (var key in BatteryPresentation.WireKeys)
         {
             var field = key is "CycleCount" or "CurrentCapacity"
-                ? fields.FirstOrDefault(f => f.Path.SequenceEqual(new[] { key }))
-                : fields.FirstOrDefault(f => f.Path.SequenceEqual(new[] { "BatteryData", key }))
-                    ?? fields.FirstOrDefault(f => f.Path.SequenceEqual(new[] { key }));
+                ? fields.FirstOrDefault(f => f.Path.Length == 1 && f.Path[0] == key)
+                : fields.FirstOrDefault(f =>
+                        f.Path.Length == 2 && f.Path[0] == "BatteryData" && f.Path[1] == key
+                    ) ?? fields.FirstOrDefault(f => f.Path.Length == 1 && f.Path[0] == key);
             if (
                 field?.Kind != "number"
                 || !decimal.TryParse(
@@ -411,7 +434,7 @@ public sealed record LiveBatterySnapshot(
                 values[key] = (int)number;
         }
         var chargingField = fields.FirstOrDefault(f =>
-            f.Path.SequenceEqual(new[] { "IsCharging" })
+            f.Path.Length == 1 && f.Path[0] == "IsCharging"
         );
         bool? charging = chargingField?.Kind == "boolean" ? chargingField.Value == "true" : null;
         var core = new SortedDictionary<string, object>(StringComparer.Ordinal);
@@ -432,7 +455,7 @@ public sealed record LiveBatterySnapshot(
             throw new InvalidDataException();
         static string Hash(string value) =>
             Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(value)));
-        return new(
+        var snapshot = new LiveBatterySnapshot(
             values,
             Hash(JsonSerializer.Serialize(core)),
             DateTimeOffset.UtcNow,
@@ -440,6 +463,8 @@ public sealed record LiveBatterySnapshot(
             details,
             Hash(details)
         );
+        FieldsCache.AddOrUpdate(snapshot, fields.ToArray());
+        return snapshot;
     }
 }
 
@@ -472,7 +497,7 @@ public sealed class LiveBatteryCache
         }
     }
 
-    public byte[] Response(
+    public Dictionary<string, object> ResponseDictionary(
         Guid id,
         string? revision,
         bool includesDetails = false,
@@ -510,7 +535,17 @@ public sealed class LiveBatteryCache
                         result["charging"] = charging;
                 }
             }
-            return JsonSerializer.SerializeToUtf8Bytes(result);
+            return result;
         }
     }
+
+    public byte[] Response(
+        Guid id,
+        string? revision,
+        bool includesDetails = false,
+        string? detailsRevision = null
+    ) =>
+        JsonSerializer.SerializeToUtf8Bytes(
+            ResponseDictionary(id, revision, includesDetails, detailsRevision)
+        );
 }

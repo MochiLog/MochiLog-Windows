@@ -102,14 +102,17 @@ public sealed class CompanionRuntime : IDisposable
         if (_started)
             return;
         _started = true;
-        try
+        _ = Task.Run(() =>
         {
-            BatteryLogStorage.Prune();
-        }
-        catch (Exception error)
-        {
-            Record("Battery log archive cleanup failed: " + error.Message);
-        }
+            try
+            {
+                BatteryLogStorage.Prune();
+            }
+            catch (Exception error)
+            {
+                Record("Battery log archive cleanup failed: " + error.Message);
+            }
+        });
         try
         {
             Server.Start();
@@ -673,22 +676,41 @@ public sealed class CompanionRuntime : IDisposable
         }
     }
 
+    private static readonly JsonSerializerOptions IndentedJsonOptions = new()
+    {
+        WriteIndented = true,
+    };
+    private int? _cachedRetentionDays;
+    private DateOnly? _lastPrunedDate;
+
     public int DebugRetentionDays
     {
-        get => int.TryParse(ReadRetention(), out var value) ? Math.Clamp(value, 7, 365) : 30;
-        set
+        get
         {
             lock (_events)
             {
+                if (_cachedRetentionDays is { } cached)
+                    return cached;
+                var resolved = int.TryParse(ReadRetention(), out var value)
+                    ? Math.Clamp(value, 7, 365)
+                    : 30;
+                _cachedRetentionDays = resolved;
+                return resolved;
+            }
+        }
+        set
+        {
+            var clamped = Math.Clamp(value, 7, 365);
+            lock (_events)
+            {
                 Directory.CreateDirectory(StateStore.Root);
-                File.WriteAllText(
-                    RetentionFile,
-                    Math.Clamp(value, 7, 365).ToString(CultureInfo.InvariantCulture)
-                );
+                File.WriteAllText(RetentionFile, clamped.ToString(CultureInfo.InvariantCulture));
+                _cachedRetentionDays = clamped;
+                _lastPrunedDate = null;
                 PruneArchive();
-                DebugArchiveSync.PruneAllRemote(value);
+                DebugArchiveSync.PruneAllRemote(clamped);
                 DebugArchiveSync.RefreshAllSnapshots();
-                _diagnosticSnapshots.Prune(value);
+                _diagnosticSnapshots.Prune(clamped);
             }
             Changed?.Invoke();
         }
@@ -806,11 +828,15 @@ public sealed class CompanionRuntime : IDisposable
 
     private void PruneArchive()
     {
-        var cutoff = DateTime
-            .Today.AddDays(1 - DebugRetentionDays)
+        var today = DateOnly.FromDateTime(DateTime.Today);
+        if (_lastPrunedDate == today)
+            return;
+        var cutoff = today
+            .AddDays(1 - DebugRetentionDays)
             .ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
         foreach (var day in StoredDays().Where(day => string.CompareOrdinal(day, cutoff) < 0))
             DiagnosticLogArchive.RemoveDay(day, ArchiveRoot);
+        _lastPrunedDate = today;
     }
 
     public string PhoneDiagnosticsText(PairedPhone? phone)
@@ -864,7 +890,9 @@ public sealed class CompanionRuntime : IDisposable
                 phone.PhysicalDeviceId.ToString("D").ToUpperInvariant(),
                 out phoneReport
             );
-        var events = DebugLog.Split(Environment.NewLine).TakeLast(30).ToList();
+        List<string> events;
+        lock (_events)
+            events = _events.TakeLast(30).ToList();
         var report = new Dictionary<string, object?>
         {
             ["schema"] = 1,
@@ -971,18 +999,24 @@ public sealed class CompanionRuntime : IDisposable
                 nativeDiagnostics = snapshot,
                 recentEvents = snapshot.RecentEvents.TakeLast(40).ToArray(),
             },
-            new JsonSerializerOptions { WriteIndented = true }
+            IndentedJsonOptions
         );
     }
 
-    public byte[]? PhoneSupportDiagnosticsData(PairedPhone? phone) =>
-        phone is not null
-        && State.PhoneDiagnostics.TryGetValue(
-            phone.PhysicalDeviceId.ToString("D").ToUpperInvariant(),
-            out var report
-        )
-            ? report
-            : null;
+    public byte[]? PhoneSupportDiagnosticsData(PairedPhone? phone)
+    {
+        if (phone is null)
+            return null;
+        lock (State)
+        {
+            return State.PhoneDiagnostics.TryGetValue(
+                phone.PhysicalDeviceId.ToString("D").ToUpperInvariant(),
+                out var report
+            )
+                ? report
+                : null;
+        }
+    }
 
     public void RecordUiLifecycle(string message) => Record("UI memory: " + message);
 
@@ -991,7 +1025,8 @@ public sealed class CompanionRuntime : IDisposable
         lock (_events)
         {
             var detail = message.Replace('\r', ' ').Replace('\n', ' ');
-            var eventText = $"{DateTimeOffset.Now:O} | {new string(detail.Take(800).ToArray())}";
+            var trimmed = detail.Length > 800 ? detail[..800] : detail;
+            var eventText = $"{DateTimeOffset.Now:O} | {trimmed}";
             _events.Add(eventText);
             if (_events.Count > 500)
                 _events.RemoveRange(0, _events.Count - 500);
@@ -999,13 +1034,13 @@ public sealed class CompanionRuntime : IDisposable
             {
                 Directory.CreateDirectory(StateStore.Root);
                 var temporary = EventsFile + ".new";
-                File.WriteAllText(temporary, JsonSerializer.Serialize(_events));
+                File.WriteAllBytes(temporary, JsonSerializer.SerializeToUtf8Bytes(_events));
                 File.Move(temporary, EventsFile, true);
                 AppendArchive(eventText);
                 PruneArchive();
             }
             catch (Exception error) when (error is IOException or UnauthorizedAccessException)
-            { /* Debug logging must not block transfers. */
+            { /* デバッグログの失敗で転送処理を中断させない */
             }
         }
         Changed?.Invoke();

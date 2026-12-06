@@ -16,20 +16,24 @@
                     Style="{StaticResource TitleTextBlockStyle}"
                     AutomationProperties.AutomationId="PageHeading"
                 />
-                <TextBlock x:Name="PageIntro" TextWrapping="Wrap" Opacity="0.7" />
+                <TextBlock
+                    x:Name="PageIntro"
+                    TextWrapping="Wrap"
+                    Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                />
             </StackPanel>
-            <Border
-                Background="{ThemeResource CardBackgroundFillColorDefaultBrush}"
-                CornerRadius="18"
-                Padding="20"
-            >
+            <Border Style="{StaticResource CompanionCardStyle}">
                 <StackPanel Spacing="12">
                     <TextBlock
                         x:Name="StorageTitle"
                         Style="{StaticResource SubtitleTextBlockStyle}"
                     />
                     <ToggleSwitch x:Name="KeepToggle" Toggled="SettingsChanged" />
-                    <TextBlock x:Name="KeepHint" TextWrapping="Wrap" Opacity="0.72" />
+                    <TextBlock
+                        x:Name="KeepHint"
+                        TextWrapping="Wrap"
+                        Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                    />
                     <StackPanel Orientation="Horizontal" Spacing="18">
                         <NumberBox
                             x:Name="LimitBox"
@@ -50,74 +54,115 @@
                             ValueChanged="NumberSettingsChanged"
                         />
                     </StackPanel>
-                    <TextBlock x:Name="UsageText" Opacity="0.72" />
+                    <TextBlock
+                        x:Name="UsageText"
+                        Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                    />
                 </StackPanel>
             </Border>
-            <Border
-                Background="{ThemeResource CardBackgroundFillColorDefaultBrush}"
-                CornerRadius="18"
-                Padding="20"
-            >
+            <Border Style="{StaticResource CompanionCardStyle}">
                 <StackPanel Spacing="14">
                     <Grid ColumnSpacing="10">
                         <Grid.ColumnDefinitions>
                             <ColumnDefinition Width="*" />
                             <ColumnDefinition Width="Auto" />
+                            <ColumnDefinition Width="Auto" />
                         </Grid.ColumnDefinitions>
                         <TextBox x:Name="SearchBox" TextChanged="SearchChanged" />
-                        <Button x:Name="RefreshButton" Grid.Column="1" Click="RefreshClicked" />
+                        <ProgressRing
+                            x:Name="LogsLoading"
+                            Grid.Column="1"
+                            Width="20"
+                            Height="20"
+                            IsActive="False"
+                            Visibility="Collapsed"
+                            VerticalAlignment="Center"
+                        />
+                        <Button x:Name="RefreshButton" Grid.Column="2" Click="RefreshClicked" />
                     </Grid>
-                    <ListView
-                        x:Name="LogsList"
-                        Height="400"
-                        SelectionMode="Multiple"
-                        SelectionChanged="SelectionChanged"
-                    >
-                        <ListView.ItemTemplate>
-                            <DataTemplate>
-                                <Grid Padding="6" ColumnSpacing="16">
-                                    <Grid.ColumnDefinitions>
-                                        <ColumnDefinition Width="*" />
-                                        <ColumnDefinition Width="180" />
-                                        <ColumnDefinition Width="100" />
-                                        <ColumnDefinition Width="110" />
-                                    </Grid.ColumnDefinitions>
-                                    <StackPanel Spacing="3">
-                                        <TextBlock
-                                            Text="{Binding DeviceName}"
-                                            FontWeight="SemiBold"
-                                        />
-                                        <TextBlock
-                                            Text="{Binding Name}"
-                                            Opacity="0.65"
-                                            TextTrimming="CharacterEllipsis"
-                                        />
-                                    </StackPanel>
-                                    <TextBlock
-                                        Grid.Column="1"
-                                        Text="{Binding KindAndDay}"
-                                        VerticalAlignment="Center"
-                                    />
-                                    <TextBlock
-                                        Grid.Column="2"
-                                        Text="{Binding SizeText}"
-                                        VerticalAlignment="Center"
-                                    />
-                                    <TextBlock
-                                        Grid.Column="3"
-                                        Text="{Binding Status}"
-                                        VerticalAlignment="Center"
-                                    />
-                                </Grid>
-                            </DataTemplate>
-                        </ListView.ItemTemplate>
-                    </ListView>
+                    <Border Style="{StaticResource CompanionInsetSurfaceStyle}" Padding="4">
+                        <Grid>
+                            <ListView
+                                x:Name="LogsList"
+                                Height="400"
+                                SelectionMode="Multiple"
+                                SelectionChanged="SelectionChanged"
+                            >
+                                <ListView.ItemTemplate>
+                                    <DataTemplate>
+                                        <Grid Padding="6" ColumnSpacing="16">
+                                            <Grid.ColumnDefinitions>
+                                                <ColumnDefinition Width="*" />
+                                                <ColumnDefinition Width="180" />
+                                                <ColumnDefinition Width="96" />
+                                                <ColumnDefinition Width="Auto" />
+                                            </Grid.ColumnDefinitions>
+                                            <StackPanel Spacing="3">
+                                                <TextBlock
+                                                    Text="{Binding DeviceName}"
+                                                    FontWeight="SemiBold"
+                                                />
+                                                <TextBlock
+                                                    Text="{Binding Name}"
+                                                    Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                                                    FontSize="12"
+                                                    TextTrimming="CharacterEllipsis"
+                                                />
+                                            </StackPanel>
+                                            <TextBlock
+                                                Grid.Column="1"
+                                                Text="{Binding KindAndDay}"
+                                                VerticalAlignment="Center"
+                                            />
+                                            <TextBlock
+                                                Grid.Column="2"
+                                                Text="{Binding SizeText}"
+                                                VerticalAlignment="Center"
+                                                HorizontalAlignment="Right"
+                                            />
+                                            <Border
+                                                Grid.Column="3"
+                                                Background="{Binding StatusBackground}"
+                                                CornerRadius="8"
+                                                Padding="9,4"
+                                                VerticalAlignment="Center"
+                                            >
+                                                <TextBlock
+                                                    Text="{Binding Status}"
+                                                    FontSize="12"
+                                                    FontWeight="SemiBold"
+                                                    Foreground="{Binding StatusForeground}"
+                                                />
+                                            </Border>
+                                        </Grid>
+                                    </DataTemplate>
+                                </ListView.ItemTemplate>
+                            </ListView>
+                            <TextBlock
+                                x:Name="EmptyLogsText"
+                                Visibility="Collapsed"
+                                HorizontalAlignment="Center"
+                                VerticalAlignment="Center"
+                                TextWrapping="Wrap"
+                                Margin="24"
+                                Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                            />
+                        </Grid>
+                    </Border>
                     <StackPanel Orientation="Horizontal" Spacing="10">
-                        <Button x:Name="ExportButton" Click="ExportClicked" />
+                        <Button
+                            x:Name="ExportButton"
+                            Click="ExportClicked"
+                            Style="{StaticResource AccentButtonStyle}"
+                        />
                         <Button x:Name="ResendButton" Click="ResendClicked" />
                         <Button x:Name="DeleteButton" Click="DeleteClicked" />
                     </StackPanel>
-                    <TextBlock x:Name="PendingHint" TextWrapping="Wrap" Opacity="0.7" />
+                    <TextBlock
+                        x:Name="PendingHint"
+                        TextWrapping="Wrap"
+                        Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                    />
                     <TextBlock x:Name="NoticeText" TextWrapping="Wrap" />
                 </StackPanel>
             </Border>

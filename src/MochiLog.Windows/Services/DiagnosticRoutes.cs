@@ -160,50 +160,51 @@ public static class DiagnosticRoutes
         if (phone.ManualAddress is { Length: > 0 } manual)
             return [new(manual, "manual")];
         var now = at ?? DateTimeOffset.UtcNow;
+        lock (Gate)
+            return CandidatesLocked(phone, Load(phone.PhysicalDeviceId), now);
+    }
+
+    /// <summary>ロック保持中に読み込み済みのキャッシュから候補リストを構築する。</summary>
+    private static Candidate[] CandidatesLocked(PairedPhone phone, Cache cache, DateTimeOffset now)
+    {
+        if (phone.ManualAddress is { Length: > 0 } manual)
+            return [new(manual, "manual")];
         static bool Fresh(DateTimeOffset? date, DateTimeOffset now, TimeSpan age) =>
             date is { } value && now >= value && now - value <= age;
-        lock (Gate)
-        {
-            var cache = Load(phone.PhysicalDeviceId);
-            var candidates = new List<Candidate>();
-            if (Fresh(cache.HintsAt, now, TimeSpan.FromHours(1)))
-                candidates.AddRange(
-                    cache
-                        .Hints.Where(value =>
-                            value is not null && PrivateLanAddress(value) is not null
-                        )
-                        .Select(value => new Candidate(
-                            value,
-                            "authenticated mobile LAN hint (unverified)"
-                        ))
-                );
-            if (
-                Fresh(cache.VerifiedAt, now, TimeSpan.FromDays(7))
-                && cache.Verified is { } address
-                && PrivateLanAddress(address) is not null
-            )
-                candidates.Add(new(address, "previous OS-authenticated endpoint"));
-            // A mobile app can be paused after today's logs or be suspended.
-            // Retain recent sealed hints as fallbacks; OS pairing still proves identity.
-            if (
-                !Fresh(cache.HintsAt, now, TimeSpan.FromHours(1))
-                && Fresh(cache.HintsAt, now, TimeSpan.FromHours(24))
-            )
-                candidates.AddRange(
-                    cache
-                        .Hints.Where(value =>
-                            value is not null && PrivateLanAddress(value) is not null
-                        )
-                        .Select(value => new Candidate(
-                            value,
-                            "recent authenticated mobile LAN hint (unverified)"
-                        ))
-                );
-            // Last candidate preserves older mobile versions without hints.
-            if (phone.LastKnownAddress is { Length: > 0 } peer)
-                candidates.Add(new(peer, "transfer peer fallback (unverified)"));
-            return candidates.DistinctBy(value => value.Address).ToArray();
-        }
+        var candidates = new List<Candidate>();
+        if (Fresh(cache.HintsAt, now, TimeSpan.FromHours(1)))
+            candidates.AddRange(
+                cache
+                    .Hints.Where(value => value is not null && PrivateLanAddress(value) is not null)
+                    .Select(value => new Candidate(
+                        value,
+                        "authenticated mobile LAN hint (unverified)"
+                    ))
+            );
+        if (
+            Fresh(cache.VerifiedAt, now, TimeSpan.FromDays(7))
+            && cache.Verified is { } address
+            && PrivateLanAddress(address) is not null
+        )
+            candidates.Add(new(address, "previous OS-authenticated endpoint"));
+        // A mobile app can be paused after today's logs or be suspended.
+        // Retain recent sealed hints as fallbacks; OS pairing still proves identity.
+        if (
+            !Fresh(cache.HintsAt, now, TimeSpan.FromHours(1))
+            && Fresh(cache.HintsAt, now, TimeSpan.FromHours(24))
+        )
+            candidates.AddRange(
+                cache
+                    .Hints.Where(value => value is not null && PrivateLanAddress(value) is not null)
+                    .Select(value => new Candidate(
+                        value,
+                        "recent authenticated mobile LAN hint (unverified)"
+                    ))
+            );
+        // Last candidate preserves older mobile versions without hints.
+        if (phone.LastKnownAddress is { Length: > 0 } peer)
+            candidates.Add(new(peer, "transfer peer fallback (unverified)"));
+        return candidates.DistinctBy(value => value.Address).ToArray();
     }
 
     public static Report Describe(PairedPhone phone)
@@ -221,7 +222,7 @@ public static class DiagnosticRoutes
                 cache.HintsAt,
                 cache.Verified,
                 cache.VerifiedAt,
-                Candidates(phone).Take(8).ToArray()
+                CandidatesLocked(phone, cache, DateTimeOffset.UtcNow).Take(8).ToArray()
             );
         }
     }

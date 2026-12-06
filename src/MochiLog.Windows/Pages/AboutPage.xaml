@@ -11,42 +11,44 @@
             Width="{Binding ActualWidth, ElementName=ContentScroll}"
             AutomationProperties.AutomationId="PageColumn"
         >
-            <TextBlock
-                Text="MochiLog Windows"
-                Style="{StaticResource TitleTextBlockStyle}"
-                AutomationProperties.AutomationId="PageHeading"
-            />
-            <TextBlock x:Name="VersionText" Opacity="0.72" />
-            <Border
-                Background="{ThemeResource CardBackgroundFillColorDefaultBrush}"
-                CornerRadius="18"
-                Padding="20"
-            >
-                <StackPanel Spacing="12">
-                    <TextBlock x:Name="AboutText" TextWrapping="Wrap" />
-                    <Button
-                        x:Name="RepositoryButton"
-                        Click="RepositoryClicked"
-                        HorizontalAlignment="Left"
+            <StackPanel Spacing="4">
+                <TextBlock
+                    Text="MochiLog Windows"
+                    Style="{StaticResource TitleTextBlockStyle}"
+                    AutomationProperties.AutomationId="PageHeading"
+                />
+                <TextBlock
+                    x:Name="VersionText"
+                    Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                />
+            </StackPanel>
+            <Border Style="{StaticResource CompanionCardStyle}">
+                <StackPanel Spacing="16">
+                    <TextBlock
+                        x:Name="AboutText"
+                        TextWrapping="Wrap"
+                        Foreground="{ThemeResource TextFillColorSecondaryBrush}"
                     />
-                    <Button
-                        x:Name="UpdateButton"
-                        Click="UpdateClicked"
-                        HorizontalAlignment="Left"
-                    />
-                    <Button
-                        x:Name="LicenseButton"
-                        Click="LicenseClicked"
-                        HorizontalAlignment="Left"
-                    />
-                    <HyperlinkButton
-                        x:Name="PrivacyLink"
-                        NavigateUri="https://mochilog.ryuya-dev.net/privacy"
-                    />
-                    <HyperlinkButton
-                        x:Name="TermsLink"
-                        NavigateUri="https://mochilog.ryuya-dev.net/terms"
-                    />
+                    <StackPanel Orientation="Horizontal" Spacing="10">
+                        <Button
+                            x:Name="UpdateButton"
+                            Click="UpdateClicked"
+                            Style="{StaticResource AccentButtonStyle}"
+                        />
+                        <Button x:Name="RepositoryButton" Click="RepositoryClicked" />
+                        <Button x:Name="LicenseButton" Click="LicenseClicked" />
+                    </StackPanel>
+                    <Border Style="{StaticResource CompanionDividerStyle}" />
+                    <StackPanel Orientation="Horizontal" Spacing="16">
+                        <HyperlinkButton
+                            x:Name="PrivacyLink"
+                            NavigateUri="https://mochilog.ryuya-dev.net/privacy"
+                        />
+                        <HyperlinkButton
+                            x:Name="TermsLink"
+                            NavigateUri="https://mochilog.ryuya-dev.net/terms"
+                        />
+                    </StackPanel>
                 </StackPanel>
             </Border>
         </StackPanel>

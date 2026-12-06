@@ -1,5 +1,6 @@
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
+using Microsoft.UI.Xaml.Navigation;
 using MochiLog_Windows.Pages;
 using MochiLog_Windows.Services;
 
@@ -19,6 +20,7 @@ public sealed partial class MainShell : UserControl
         _owner = owner;
         InitializeComponent();
         NavFrame.CacheSize = 0;
+        NavFrame.Navigated += NavFrame_Navigated;
         ((NavigationViewItem)NavView.MenuItems[0]).Content = UiText.Get("win_home");
         ((NavigationViewItem)NavView.MenuItems[1]).Content = UiText.Get("live_title");
         ((NavigationViewItem)NavView.MenuItems[2]).Content = UiText.Get("mt_battery_logs");
@@ -66,6 +68,7 @@ public sealed partial class MainShell : UserControl
     public void Release()
     {
         Loaded -= ShellLoaded;
+        NavFrame.Navigated -= NavFrame_Navigated;
         NavView.SelectionChanged -= NavView_SelectionChanged;
         AppTitleBar.PaneToggleRequested -= TitleBar_PaneToggleRequested;
         AppTitleBar.BackRequested -= TitleBar_BackRequested;
@@ -74,6 +77,9 @@ public sealed partial class MainShell : UserControl
         NavFrame.ForwardStack.Clear();
         Content = null;
     }
+
+    private void NavFrame_Navigated(object sender, NavigationEventArgs args) =>
+        AppTitleBar.IsBackButtonVisible = NavFrame.CanGoBack;
 
     private void TitleBar_PaneToggleRequested(TitleBar sender, object args) =>
         NavView.IsPaneOpen = !NavView.IsPaneOpen;

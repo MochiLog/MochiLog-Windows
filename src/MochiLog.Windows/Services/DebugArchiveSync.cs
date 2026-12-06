@@ -1,6 +1,5 @@
 using System.Globalization;
 using System.Text.Json;
-using System.Text.RegularExpressions;
 
 namespace MochiLog_Windows.Services;
 
@@ -42,7 +41,8 @@ public static class DebugArchiveSync
         Path.Combine(StateStore.Root, "PhoneDebugLogs", deviceId.ToString("D").ToUpperInvariant());
 
     private static string? Expand(string compact) =>
-        Regex.IsMatch(compact, "^[0-9]{8}$")
+        compact.Length == 8
+        && compact.All(char.IsAsciiDigit)
         && DateOnly.TryParseExact(
             compact,
             "yyyyMMdd",

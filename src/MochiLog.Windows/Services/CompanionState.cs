@@ -65,7 +65,7 @@ public static class StateStore
         );
 #endif
     private static string FileName => Path.Combine(Root, "state.bin");
-    private static readonly JsonSerializerOptions JsonOptions = new() { WriteIndented = true };
+    private static readonly JsonSerializerOptions JsonOptions = new() { WriteIndented = false };
     private static readonly object Gate = new();
 
     public static CompanionState Load()

@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Globalization;
 using System.Text.Json;
 
@@ -7,11 +8,15 @@ public static class UiText
 {
     private static readonly JsonDocument? Windows = Load("WindowsStrings.json");
     private static readonly JsonDocument? Shared = Load("Shared.xcstrings");
+    private static readonly ConcurrentDictionary<(string Language, string Key), string> Cache = new();
 
     private static JsonDocument? Load(string name)
     {
         var path = Path.Combine(AppContext.BaseDirectory, "resources", name);
-        return File.Exists(path) ? JsonDocument.Parse(File.ReadAllText(path)) : null;
+        if (!File.Exists(path))
+            return null;
+        using var stream = File.OpenRead(path);
+        return JsonDocument.Parse(stream);
     }
 
     private static string Language
@@ -34,9 +39,10 @@ public static class UiText
         }
     }
 
-    public static string Get(string key)
+    public static string Get(string key) => Cache.GetOrAdd((Language, key), static pair => Resolve(pair.Language, pair.Key));
+
+    private static string Resolve(string language, string key)
     {
-        var language = Language;
         if (
             Windows is not null
             && Windows.RootElement.TryGetProperty(language, out var group)

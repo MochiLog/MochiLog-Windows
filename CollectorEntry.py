@@ -12,8 +12,6 @@ import traceback
 
 freeze_support()
 
-from pymobiledevice3.__main__ import main
-
 
 if __name__ == "__main__":
     try:
@@ -30,6 +28,8 @@ if __name__ == "__main__":
 
             direct_main(sys.argv[2:])
         else:
+            from pymobiledevice3.__main__ import main
+
             main()
     except SystemExit as error:
         if error.code is None:

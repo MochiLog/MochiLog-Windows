@@ -5,6 +5,7 @@ using System.Net.Sockets;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
+using System.Text.RegularExpressions;
 using Makaretu.Dns;
 using Org.BouncyCastle.Crypto.Parameters;
 using Org.BouncyCastle.Security;
@@ -33,8 +34,9 @@ internal sealed class PairingSession
     public int AuditEvents { get; set; }
 }
 
-public sealed class TransferServer : IDisposable
+public sealed partial class TransferServer : IDisposable
 {
+    private static readonly byte[] NewLineBytes = [(byte)'\n'];
 #if MOCHILOG_PROTOCOL_TEST
     public const int PreferredPort = 54566;
 #else
@@ -160,8 +162,7 @@ public sealed class TransferServer : IDisposable
     {
         lock (_gate)
         {
-            var addresses = LanAddresses();
-            var tailnet = TailnetAddress();
+            var (addresses, tailnet) = DiscoverAddresses();
             var signature = string.Join(",", addresses) + "|" + tailnet;
             if (!force && _advertisedAddresses == signature)
                 return;
@@ -209,8 +210,7 @@ public sealed class TransferServer : IDisposable
         var host = _state.HostId;
         var sessionId = Guid.NewGuid();
         var code = RandomNumberGenerator.GetInt32(1_000_000).ToString("D6");
-        var addresses = LanAddresses();
-        var tailnet = TailnetAddress();
+        var (addresses, tailnet) = DiscoverAddresses();
         var fields = new Dictionary<string, string>
         {
             ["v"] = "3",
@@ -296,19 +296,33 @@ public sealed class TransferServer : IDisposable
                 try
                 {
                     var stream = client.GetStream();
-                    using var input = new MemoryStream();
-                    var one = new byte[1];
+                    using var input = new MemoryStream(1024);
+                    var readBuffer = new byte[4096];
+                    var foundNewline = false;
                     while (input.Length < 32_768)
                     {
-                        if (await stream.ReadAsync(one, timeout.Token) == 0)
+                        var remaining = 32_768 - (int)input.Length;
+                        var readCount = await stream.ReadAsync(
+                            readBuffer.AsMemory(0, Math.Min(readBuffer.Length, remaining)),
+                            timeout.Token
+                        );
+                        if (readCount == 0)
                             return;
-                        if (one[0] == 10)
+                        var newlineIndex = Array.IndexOf(readBuffer, (byte)10, 0, readCount);
+                        if (newlineIndex >= 0)
+                        {
+                            if (newlineIndex > 0)
+                                input.Write(readBuffer, 0, newlineIndex);
+                            foundNewline = true;
                             break;
-                        input.WriteByte(one[0]);
+                        }
+                        input.Write(readBuffer, 0, readCount);
                     }
-                    if (input.Length >= 32_768)
+                    if (!foundNewline || input.Length >= 32_768)
                         return;
-                    using var json = JsonDocument.Parse(input.ToArray());
+                    using var json = JsonDocument.Parse(
+                        input.GetBuffer().AsMemory(0, (int)input.Length)
+                    );
                     var root = json.RootElement;
                     var remoteAddress = (client.Client.RemoteEndPoint as IPEndPoint)?.Address;
                     var peer =
@@ -325,7 +339,7 @@ public sealed class TransferServer : IDisposable
                         if (response is not null)
                         {
                             await stream.WriteAsync(response, timeout.Token);
-                            await stream.WriteAsync(new byte[] { 10 }, timeout.Token);
+                            await stream.WriteAsync(NewLineBytes, timeout.Token);
                         }
                         return;
                     }
@@ -336,7 +350,7 @@ public sealed class TransferServer : IDisposable
                         if (response is not null)
                         {
                             await stream.WriteAsync(response, timeout.Token);
-                            await stream.WriteAsync(new byte[] { 10 }, timeout.Token);
+                            await stream.WriteAsync(NewLineBytes, timeout.Token);
                         }
                         return;
                     }
@@ -737,14 +751,12 @@ public sealed class TransferServer : IDisposable
             {
                 if (backgroundNotice)
                     return null;
-                return EncryptResponse(
+                return EncryptControl(
                     phone.Secret,
                     hostId,
                     physicalId,
                     nonce,
-                    new byte[] { 0, 0 }
-                        .Concat(JsonSerializer.SerializeToUtf8Bytes(new { type = "unpair" }))
-                        .ToArray()
+                    JsonSerializer.SerializeToUtf8Bytes(new { type = "unpair" })
                 );
             }
             var routeChanged = false;
@@ -880,7 +892,7 @@ public sealed class TransferServer : IDisposable
                 var source = allowed.FirstOrDefault(p => p.PhysicalDeviceId == sourceId);
                 if (source is null)
                     return null;
-                var control = LiveBattery.Response(
+                var data = LiveBattery.ResponseDictionary(
                     sourceId,
                     Get(request, "liveBatteryRevision"),
                     Get(request, "liveBatteryDetailsVersion") == "1",
@@ -888,29 +900,20 @@ public sealed class TransferServer : IDisposable
                 );
                 if (Get(request, "liveBatterySharedVersion") == "1")
                 {
-                    var data = System.Text.Json.Nodes.JsonNode.Parse(control)!.AsObject();
                     data["sharedVersion"] = 1;
-                    data["sourcePhysicalDeviceID"] = sourceId.ToString("D").ToUpperInvariant();
+                    data["sourcePhysicalDeviceID"] = Upper(sourceId);
                     data["scope"] = scope ?? "";
-                    data["sources"] = JsonSerializer.SerializeToNode(
-                        allowed.Select(p => new
+                    data["sources"] = allowed
+                        .Select(p => new
                         {
-                            physicalDeviceID = p.PhysicalDeviceId.ToString("D").ToUpperInvariant(),
+                            physicalDeviceID = Upper(p.PhysicalDeviceId),
                             model = p.Model,
                         })
-                    );
-                    control = JsonSerializer.SerializeToUtf8Bytes(data);
+                        .ToArray();
                 }
+                var control = JsonSerializer.SerializeToUtf8Bytes(data);
                 LiveBatteryRequested?.Invoke(source, Get(request, "liveBatteryRefresh") == "1");
-                return EncryptResponse(
-                    phone.Secret,
-                    hostId,
-                    physicalId,
-                    nonce,
-                    new byte[] { 0, 0 }
-                        .Concat(control)
-                        .ToArray()
-                );
+                return EncryptControl(phone.Secret, hostId, physicalId, nonce, control);
             }
 
             if (
@@ -996,15 +999,7 @@ public sealed class TransferServer : IDisposable
                         until = untilText,
                     }
                 );
-                return EncryptResponse(
-                    phone.Secret,
-                    hostId,
-                    physicalId,
-                    nonce,
-                    new byte[] { 0, 0 }
-                        .Concat(control)
-                        .ToArray()
-                );
+                return EncryptControl(phone.Secret, hostId, physicalId, nonce, control);
             }
             if (
                 TryHex(Get(request, "dailyResumeMAC"), out var resumeMac)
@@ -1026,15 +1021,7 @@ public sealed class TransferServer : IDisposable
                 var control = JsonSerializer.SerializeToUtf8Bytes(
                     new { type = "daily-resume-ack", cloudSharingVersion = "1" }
                 );
-                return EncryptResponse(
-                    phone.Secret,
-                    hostId,
-                    physicalId,
-                    nonce,
-                    new byte[] { 0, 0 }
-                        .Concat(control)
-                        .ToArray()
-                );
+                return EncryptControl(phone.Secret, hostId, physicalId, nonce, control);
             }
             if (ack.StartsWith("Shared::", StringComparison.Ordinal))
             {
@@ -1136,46 +1123,56 @@ public sealed class TransferServer : IDisposable
                     );
                 if (File.Exists(offeredFile) && new FileInfo(offeredFile).Length <= MaximumLogBytes)
                 {
-                    var bytes = File.ReadAllBytes(offeredFile!);
-                    var actual = Convert.ToHexString(SHA256.HashData(bytes)).ToLowerInvariant();
                     var forced = File.Exists(offeredFile + ".force-resend");
-                    if (actual == offeredDigest && decision == "have" && !forced)
+                    if (decision == "have")
                     {
-                        if (sharedOffer)
-                            _cloudSharing.Acknowledge(offeredToken, offeredFile!, physicalId);
-                        else
+                        var actual = Sha256HexFile(offeredFile!);
+                        if (actual == offeredDigest && !forced)
                         {
-                            lock (_state)
+                            if (sharedOffer)
+                                _cloudSharing.Acknowledge(offeredToken, offeredFile!, physicalId);
+                            else
                             {
-                                _state.Delivered.Add(
-                                    Upper(phone.PhysicalDeviceId) + "|" + offeredToken
-                                );
-                                StateStore.Save(_state);
+                                lock (_state)
+                                {
+                                    _state.Delivered.Add(
+                                        Upper(phone.PhysicalDeviceId) + "|" + offeredToken
+                                    );
+                                    StateStore.Save(_state);
+                                }
+                                BatteryLogStorage.ArchiveAcknowledged(offeredFile!, phone);
                             }
-                            BatteryLogStorage.ArchiveAcknowledged(offeredFile!, phone);
+                            StatusChanged?.Invoke(
+                                $"{phone.Name}: preflight decision=have, action=skip {CloudLogSharing.DebugLabel(offeredToken)}; SHA-256 {offeredDigest[..12]}"
+                            );
                         }
-                        StatusChanged?.Invoke(
-                            $"{phone.Name}: preflight decision=have, action=skip {CloudLogSharing.DebugLabel(offeredToken)}; SHA-256 {offeredDigest[..12]}"
-                        );
-                    }
-                    else if (actual == offeredDigest && decision == "send")
-                    {
-                        StatusChanged?.Invoke(
-                            $"{phone.Name}: preflight decision=send, action=transfer {CloudLogSharing.DebugLabel(offeredToken)}; SHA-256 {offeredDigest[..12]}; bytes={bytes.Length}"
-                        );
-                        return EncryptLog(
-                            phone.Secret,
-                            hostId,
-                            physicalId,
-                            nonce,
-                            offeredToken,
-                            bytes
-                        );
+                        else
+                            StatusChanged?.Invoke(
+                                $"{phone.Name}: preflight decision={decision} not applied for {CloudLogSharing.DebugLabel(offeredToken)}; {(actual != offeredDigest ? "digest changed" : "manual resend overrides skip")}; offering current file"
+                            );
                     }
                     else
+                    {
+                        var bytes = File.ReadAllBytes(offeredFile!);
+                        var actual = Convert.ToHexStringLower(SHA256.HashData(bytes));
+                        if (actual == offeredDigest)
+                        {
+                            StatusChanged?.Invoke(
+                                $"{phone.Name}: preflight decision=send, action=transfer {CloudLogSharing.DebugLabel(offeredToken)}; SHA-256 {offeredDigest[..12]}; bytes={bytes.Length}"
+                            );
+                            return EncryptLog(
+                                phone.Secret,
+                                hostId,
+                                physicalId,
+                                nonce,
+                                offeredToken,
+                                bytes
+                            );
+                        }
                         StatusChanged?.Invoke(
-                            $"{phone.Name}: preflight decision={decision} not applied for {CloudLogSharing.DebugLabel(offeredToken)}; {(actual != offeredDigest ? "digest changed" : "manual resend overrides skip")}; offering current file"
+                            $"{phone.Name}: preflight decision={decision} not applied for {CloudLogSharing.DebugLabel(offeredToken)}; digest changed; offering current file"
                         );
+                    }
                 }
                 else
                     StatusChanged?.Invoke(
@@ -1209,22 +1206,22 @@ public sealed class TransferServer : IDisposable
                         : Path.GetRelativePath(QueuePath(phone), own)
                             .Replace(Path.DirectorySeparatorChar.ToString(), "::")
                 );
-            if (
-                next is not null
-                && (
+            long nextLength = 0;
+            if (next is not null)
+            {
+                nextLength = new FileInfo(next).Length;
+                if (
                     (!ValidToken(token) && CloudLogSharing.Parse(token) is null)
-                    || new FileInfo(next).Length > MaximumLogBytes
+                    || nextLength > MaximumLogBytes
                 )
-            )
-                return null;
+                    return null;
+            }
             if (offerEnabled && next is not null)
             {
-                var digest = Convert
-                    .ToHexString(SHA256.HashData(File.ReadAllBytes(next)))
-                    .ToLowerInvariant();
+                var digest = Sha256HexFile(next);
                 var forced = File.Exists(next + ".force-resend");
                 StatusChanged?.Invoke(
-                    $"{phone.Name}: preflight offer {CloudLogSharing.DebugLabel(token)}; SHA-256 {digest[..12]}; bytes={new FileInfo(next).Length}; forced={forced}"
+                    $"{phone.Name}: preflight offer {CloudLogSharing.DebugLabel(token)}; SHA-256 {digest[..12]}; bytes={nextLength}; forced={forced}"
                 );
                 var sourceId = CloudLogSharing.Parse(token)?.Origin ?? physicalId;
                 var sourceModel =
@@ -1315,47 +1312,62 @@ public sealed class TransferServer : IDisposable
         return EncryptResponse(secret, hostId, physicalId, nonce, plain);
     }
 
+    /// <summary>ファイル全体を一括メモリ読込せずに SHA-256 小文字 16 進ダイジェストを計算する。</summary>
+    private static string Sha256HexFile(string path)
+    {
+        using var stream = File.OpenRead(path);
+        return Convert.ToHexStringLower(SHA256.HashData(stream));
+    }
+
+    /// <summary>トークン長 0 の制御フレームを単一配列で組み立てて暗号化する。</summary>
+    private static byte[] EncryptControl(
+        byte[] secret,
+        Guid hostId,
+        Guid physicalId,
+        Guid nonce,
+        byte[] control
+    )
+    {
+        var plain = new byte[2 + control.Length];
+        control.CopyTo(plain.AsSpan(2));
+        return EncryptResponse(secret, hostId, physicalId, nonce, plain);
+    }
+
     private static byte[] EncryptResponse(
         byte[] secret,
         Guid hostId,
         Guid physicalId,
         Guid nonce,
-        byte[] plain
+        ReadOnlySpan<byte> plain
     )
     {
-        var iv = RandomNumberGenerator.GetBytes(12);
-        var ciphertext = new byte[plain.Length];
-        var tag = new byte[16];
+        var bodyLength = 12 + plain.Length + 16;
+        var frame = new byte[4 + bodyLength];
+        BinaryPrimitives.WriteUInt32BigEndian(frame.AsSpan(0, 4), (uint)bodyLength);
+        var iv = frame.AsSpan(4, 12);
+        RandomNumberGenerator.Fill(iv);
+        var ciphertext = frame.AsSpan(16, plain.Length);
+        var tag = frame.AsSpan(16 + plain.Length, 16);
         var aad = Encoding.UTF8.GetBytes(
             $"v2|response|{Upper(hostId)}|{Upper(physicalId)}|{Upper(nonce)}"
         );
         using (var aes = new AesGcm(secret, 16))
             aes.Encrypt(iv, plain, ciphertext, tag, aad);
-        var combined = new byte[iv.Length + ciphertext.Length + tag.Length];
-        iv.CopyTo(combined, 0);
-        ciphertext.CopyTo(combined, iv.Length);
-        tag.CopyTo(combined, iv.Length + ciphertext.Length);
-        var frame = new byte[4 + combined.Length];
-        BinaryPrimitives.WriteUInt32BigEndian(frame, (uint)combined.Length);
-        combined.CopyTo(frame, 4);
         return frame;
     }
 
     public static string QueuePath(PairedPhone phone) =>
         Path.Combine(StateStore.Root, "Queue", Upper(phone.PhysicalDeviceId));
 
+    [GeneratedRegex("^ProxiedDevice-[a-fA-F0-9]+$")]
+    private static partial Regex ProxiedDeviceRegex();
+
     private static bool ValidToken(string token)
     {
         var parts = token.Split("::");
         if (parts.Length is < 2 or > 3 || parts[0] is not ("Host" or "Watch"))
             return false;
-        if (
-            parts.Length == 3
-            && !System.Text.RegularExpressions.Regex.IsMatch(
-                parts[1],
-                "^ProxiedDevice-[a-fA-F0-9]+$"
-            )
-        )
+        if (parts.Length == 3 && !ProxiedDeviceRegex().IsMatch(parts[1]))
             return false;
         var file = parts[^1];
         return file == Path.GetFileName(file)
@@ -1380,7 +1392,7 @@ public sealed class TransferServer : IDisposable
         HMACSHA256.HashData(key, Encoding.UTF8.GetBytes(message));
 
     private static string Mac(byte[] key, string message) =>
-        Convert.ToHexString(Hmac(key, message)).ToLowerInvariant();
+        Convert.ToHexStringLower(Hmac(key, message));
 
     private static bool TryHex(string? text, out byte[] bytes)
     {
@@ -1444,25 +1456,35 @@ public sealed class TransferServer : IDisposable
             .Where(address => address.Address.AddressFamily == AddressFamily.InterNetwork)
             .Select(address => address.Address.ToString());
 
-    private static string[] LanAddresses() =>
-        AllIPv4()
-            .Where(ip => ip.StartsWith("10.") || ip.StartsWith("192.168.") || Is172Private(ip))
-            .Distinct()
-            .Take(4)
-            .ToArray();
+    /// <summary>1 回のネットワークインターフェース列挙で LAN アドレス一覧と Tailnet アドレスを同時取得する。</summary>
+    private static (string[] Lan, string? Tailnet) DiscoverAddresses()
+    {
+        var lan = new List<string>(4);
+        var seenLan = new HashSet<string>(StringComparer.Ordinal);
+        string? tailnet = null;
+        foreach (var ip in AllIPv4())
+        {
+            if (
+                lan.Count < 4
+                && (ip.StartsWith("10.") || ip.StartsWith("192.168.") || Is172Private(ip))
+                && seenLan.Add(ip)
+            )
+                lan.Add(ip);
+            if (
+                tailnet is null
+                && ip.Split('.') is ["100", var second, _, _]
+                && int.TryParse(second, out var part)
+                && part is >= 64 and <= 127
+            )
+                tailnet = ip;
+        }
+        return (lan.ToArray(), tailnet);
+    }
 
     private static bool Is172Private(string value) =>
         value.Split('.') is ["172", var second, _, _]
         && int.TryParse(second, out var part)
         && part is >= 16 and <= 31;
-
-    private static string? TailnetAddress() =>
-        AllIPv4()
-            .FirstOrDefault(ip =>
-                ip.Split('.') is ["100", var second, _, _]
-                && int.TryParse(second, out var part)
-                && part is >= 64 and <= 127
-            );
 
     public void Dispose()
     {

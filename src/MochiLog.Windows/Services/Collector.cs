@@ -86,8 +86,8 @@ public static partial class Collector
             {
                 var detail =
                     toolError
-                    ?? Regex
-                        .Replace(stderr, "\\x1B\\[[0-9;]*m", "")
+                    ?? AnsiEscapeRegex()
+                        .Replace(stderr, "")
                         .Split('\n')
                         .LastOrDefault(line => !string.IsNullOrWhiteSpace(line))
                         ?.Trim()
@@ -128,19 +128,13 @@ public static partial class Collector
     internal static string? ToolFailureLine(string stdout, string stderr)
     {
         static string[] Lines(string value) =>
-            Regex
-                .Replace(value, "\\x1B\\[[0-9;]*m", "")
+            AnsiEscapeRegex()
+                .Replace(value, "")
                 .Split('\n')
                 .Select(line => line.Trim())
                 .ToArray();
-        return Lines(stderr)
-                .LastOrDefault(line =>
-                    Regex.IsMatch(line, @"\b(?:ERROR|FATAL)\b", RegexOptions.IgnoreCase)
-                )
-            ?? Lines(stdout)
-                .LastOrDefault(line =>
-                    Regex.IsMatch(line, @"^(?:ERROR|FATAL)\b", RegexOptions.IgnoreCase)
-                );
+        return Lines(stderr).LastOrDefault(line => AnyErrorFatalRegex().IsMatch(line))
+            ?? Lines(stdout).LastOrDefault(line => LeadingErrorFatalRegex().IsMatch(line));
     }
 
     public static async Task<IReadOnlyList<ConnectedDevice>> BrowseAsync(
@@ -812,74 +806,88 @@ public static partial class Collector
             var failed = 0;
             var deferred = 0;
             string? lastError = null;
-            for (var index = 0; index < pending.Count; index++)
+            var stateDirty = false;
+            try
             {
-                cancellation.ThrowIfCancellationRequested();
-                var item = pending[index];
-                progress?.Invoke(index, pending.Count);
-                var name = Path.GetFileName(item.Path);
-                var token = (item.Source is null ? "Host::" : $"Watch::{item.Source}::") + name;
-                var deliveredKey =
-                    phone.PhysicalDeviceId.ToString("D").ToUpperInvariant() + "|" + token;
-                if (blockedIndices.Contains(index))
+                for (var index = 0; index < pending.Count; index++)
                 {
-                    retryHeld++;
-                    continue;
-                }
-                if (batchFailures.TryGetValue(index, out var failure))
-                {
-                    var reason = Regex.Replace(failure, @"\s+", " ").Trim();
-                    if (reason.Length > 200)
-                        reason = reason[..200];
-                    var retryAt = RecordDownloadFailure(
-                        state,
-                        phone,
-                        item.Path,
-                        item.Source,
-                        reason
-                    );
-                    failed++;
-                    lastError = $"{name}: {reason}; retry=next collection";
-                    continue;
-                }
-                var downloaded = batchDownloads[index];
-                var kind = BatteryLogKind(downloaded);
-                if (kind is null)
-                {
-                    lock (state)
+                    cancellation.ThrowIfCancellationRequested();
+                    var item = pending[index];
+                    progress?.Invoke(index, pending.Count);
+                    var name = Path.GetFileName(item.Path);
+                    var token = (item.Source is null ? "Host::" : $"Watch::{item.Source}::") + name;
+                    var deliveredKey =
+                        phone.PhysicalDeviceId.ToString("D").ToUpperInvariant() + "|" + token;
+                    if (blockedIndices.Contains(index))
                     {
-                        if (
-                            RecordUnclassified(
-                                state,
-                                deliveredKey,
-                                downloaded,
-                                item.Path,
-                                item.Source
+                        retryHeld++;
+                        continue;
+                    }
+                    if (batchFailures.TryGetValue(index, out var failure))
+                    {
+                        var reason = WhitespaceRegex().Replace(failure, " ").Trim();
+                        if (reason.Length > 200)
+                            reason = reason[..200];
+                        RecordDownloadFailure(
+                            state,
+                            phone,
+                            item.Path,
+                            item.Source,
+                            reason,
+                            save: false
+                        );
+                        stateDirty = true;
+                        failed++;
+                        lastError = $"{name}: {reason}; retry=next collection";
+                        continue;
+                    }
+                    var downloaded = batchDownloads[index];
+                    var kind = BatteryLogKind(downloaded);
+                    if (kind is null)
+                    {
+                        lock (state)
+                        {
+                            if (
+                                RecordUnclassified(
+                                    state,
+                                    deliveredKey,
+                                    downloaded,
+                                    item.Path,
+                                    item.Source
+                                )
                             )
-                        )
-                            deferred++;
-                        else
-                            skipped++;
-                        StateStore.Save(state);
+                                deferred++;
+                            else
+                                skipped++;
+                            stateDirty = true;
+                        }
+                    }
+                    else
+                    {
+                        var folder = Path.Combine(queue, kind, item.Source ?? "");
+                        Directory.CreateDirectory(folder);
+                        File.Move(downloaded, Path.Combine(folder, name), true);
+                        lock (state)
+                        {
+                            if (
+                                state.UnclassifiedObservations.Remove(deliveredKey)
+                                | state.RecheckAfter.Remove(deliveredKey)
+                            )
+                                stateDirty = true;
+                        }
+                        saved++;
+                        Trace?.Invoke(
+                            $"{phone.Name}: battery report stored; file={name}; kind={kind}; source={item.Source ?? "host"}"
+                        );
                     }
                 }
-                else
+            }
+            finally
+            {
+                if (stateDirty)
                 {
-                    var folder = Path.Combine(queue, kind, item.Source ?? "");
-                    Directory.CreateDirectory(folder);
-                    File.Move(downloaded, Path.Combine(folder, name), true);
                     lock (state)
-                    {
-                        if (
-                            state.UnclassifiedObservations.Remove(deliveredKey)
-                            | state.RecheckAfter.Remove(deliveredKey)
-                        )
-                            StateStore.Save(state);
-                    }
-                    saved++;
-                    Trace?.Invoke(
-                        $"{phone.Name}: battery report stored; file={name}; kind={kind}; source={item.Source ?? "host"}"
-                    );
+                        StateStore.Save(state);
                 }
             }
             progress?.Invoke(pending.Count, pending.Count);
@@ -1148,33 +1156,47 @@ public static partial class Collector
         );
     }
 
+    /// <summary>UTF-8 バイトスパンのまま改行数・バッテリーキー・先頭ヘッダー JSON を検証し、巨大な文字列化を回避する。</summary>
     private static string? BatteryLogKind(string file)
     {
-        if (!File.Exists(file) || new FileInfo(file).Length > 64 * 1024 * 1024)
+        var info = new FileInfo(file);
+        if (!info.Exists || info.Length > 64 * 1024 * 1024)
             return null;
         var bytes = File.ReadAllBytes(file);
+        var span = bytes.AsSpan();
         var lines = 0;
-        foreach (var value in bytes)
-            if (value == 10 && ++lines >= 100)
+        var firstNewline = -1;
+        var searchOffset = 0;
+        while (lines < 100)
+        {
+            var next = span[searchOffset..].IndexOf((byte)10);
+            if (next < 0)
                 break;
+            if (firstNewline < 0)
+                firstNewline = searchOffset + next;
+            lines++;
+            searchOffset += next + 1;
+        }
         if (lines < 100)
             return null;
-        var text = Encoding.UTF8.GetString(bytes);
         if (
-            !text.Contains("last_value_CycleCount", StringComparison.Ordinal)
-            || !text.Contains("last_value_NominalChargeCapacity", StringComparison.Ordinal)
-            || !text.Contains("last_value_AppleRawMaxCapacity", StringComparison.Ordinal)
+            span.IndexOf("last_value_CycleCount"u8) < 0
+            || span.IndexOf("last_value_NominalChargeCapacity"u8) < 0
+            || span.IndexOf("last_value_AppleRawMaxCapacity"u8) < 0
         )
             return null;
-        var firstLine = text.Split('\n')[0];
+        var headerLength = firstNewline >= 0 ? firstNewline : bytes.Length;
         try
         {
-            using var header = JsonDocument.Parse(firstLine);
-            var os =
-                header.RootElement.GetProperty("os_version").GetString()?.ToLowerInvariant() ?? "";
-            if (os.Contains("watch"))
+            using var header = JsonDocument.Parse(bytes.AsMemory(0, headerLength));
+            var os = header.RootElement.GetProperty("os_version").GetString() ?? "";
+            if (os.Contains("watch", StringComparison.OrdinalIgnoreCase))
                 return "Watch";
-            if (os.Contains("iphone") || os.Contains("ipad") || os.Contains("ios"))
+            if (
+                os.Contains("iphone", StringComparison.OrdinalIgnoreCase)
+                || os.Contains("ipad", StringComparison.OrdinalIgnoreCase)
+                || os.Contains("ios", StringComparison.OrdinalIgnoreCase)
+            )
                 return "Host";
         }
         catch { }
@@ -1183,14 +1205,15 @@ public static partial class Collector
 
     internal static bool ShouldRecheckUnclassified(string file)
     {
-        if (!File.Exists(file))
+        var info = new FileInfo(file);
+        if (!info.Exists)
             return true;
-        if (new FileInfo(file).Length >= 1_000_000)
+        if (info.Length >= 1_000_000)
             return true;
-        var text = File.ReadAllText(file);
-        return text.Contains("last_value_CycleCount", StringComparison.Ordinal)
-            || text.Contains("last_value_NominalChargeCapacity", StringComparison.Ordinal)
-            || text.Contains("last_value_AppleRawMaxCapacity", StringComparison.Ordinal);
+        var span = File.ReadAllBytes(file).AsSpan();
+        return span.IndexOf("last_value_CycleCount"u8) >= 0
+            || span.IndexOf("last_value_NominalChargeCapacity"u8) >= 0
+            || span.IndexOf("last_value_AppleRawMaxCapacity"u8) >= 0;
     }
 
     internal static UnclassifiedObservation? ObserveUnclassified(
@@ -1199,10 +1222,13 @@ public static partial class Collector
         DateTimeOffset? now = null
     )
     {
-        var bytes = File.ReadAllBytes(file);
-        if (bytes.Length == 0)
-            return null;
-        var fingerprint = Convert.ToHexString(SHA256.HashData(bytes));
+        string fingerprint;
+        using (var stream = File.OpenRead(file))
+        {
+            if (stream.Length == 0)
+                return null;
+            fingerprint = Convert.ToHexString(SHA256.HashData(stream));
+        }
         var clock = now ?? DateTimeOffset.UtcNow;
         if (previous?.Fingerprint == fingerprint)
         {
@@ -1288,11 +1314,7 @@ public static partial class Collector
     }
 
     internal static bool ReadPermissionDenied(string message) =>
-        Regex.IsMatch(
-            message,
-            @"FILE_OPEN failed with status:\s*10\b|\bPERM_DENIED\b",
-            RegexOptions.IgnoreCase
-        );
+        ReadPermissionDeniedRegex().IsMatch(message);
 
     private static string DownloadKey(PairedPhone phone, string path, string? source) =>
         phone.PhysicalDeviceId.ToString("D").ToUpperInvariant()
@@ -1339,7 +1361,8 @@ public static partial class Collector
         string path,
         string? source,
         string error,
-        DateTimeOffset? now = null
+        DateTimeOffset? now = null,
+        bool save = true
     )
     {
         var name = Path.GetFileName(path);
@@ -1351,10 +1374,11 @@ public static partial class Collector
         lock (state)
         {
             state.RecheckAfter[key] = retryAt;
-            StateStore.Save(state);
+            if (save)
+                StateStore.Save(state);
         }
         // No failure, including permission denial, can enter the delivered ledger.
-        var reason = Regex.Replace(StableDiagnostic(error), @"\s+", " ").Trim();
+        var reason = WhitespaceRegex().Replace(StableDiagnostic(error), " ").Trim();
         if (reason.Length > 300)
             reason = reason[..300];
         Trace?.Invoke(
@@ -1385,17 +1409,13 @@ public static partial class Collector
     }
 
     internal static string StableDiagnostic(string message) =>
-        Regex.Replace(
-            message,
-            @"\b\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}(?:\.\d+)? \S+ \S+\[\d+\] (?:ERROR|FATAL) ",
-            ""
-        );
+        DiagnosticTimestampPrefixRegex().Replace(message, "");
 
     internal static bool IsLikelyDailyReport(string path, string? source)
     {
         var name = System.IO.Path.GetFileName(path);
-        return Regex.IsMatch(name, @"^Analytics-[0-9]{4}-[0-9]{2}-[0-9]{2}-09[0-1][0-9][0-9][0-9]")
-            && (source is not null || Regex.IsMatch(name, @"\.[0-9]+\.ips\.ca\.synced$"));
+        return DailyReportPrefixRegex().IsMatch(name)
+            && (source is not null || HostDailyReportSuffixRegex().IsMatch(name));
     }
 
     private static bool SupportedModel(string model) =>
@@ -1440,4 +1460,28 @@ public static partial class Collector
         @"^Analytics-[0-9]{4}-[0-9]{2}-[0-9]{2}-[0-9]{6}[A-Za-z0-9._-]*\.ips\.ca\.synced$"
     )]
     private static partial Regex ValidLogName();
+
+    [GeneratedRegex(@"\x1B\[[0-9;]*m")]
+    private static partial Regex AnsiEscapeRegex();
+
+    [GeneratedRegex(@"\b(?:ERROR|FATAL)\b", RegexOptions.IgnoreCase)]
+    private static partial Regex AnyErrorFatalRegex();
+
+    [GeneratedRegex(@"^(?:ERROR|FATAL)\b", RegexOptions.IgnoreCase)]
+    private static partial Regex LeadingErrorFatalRegex();
+
+    [GeneratedRegex(@"\s+")]
+    private static partial Regex WhitespaceRegex();
+
+    [GeneratedRegex(@"FILE_OPEN failed with status:\s*10\b|\bPERM_DENIED\b", RegexOptions.IgnoreCase)]
+    private static partial Regex ReadPermissionDeniedRegex();
+
+    [GeneratedRegex(@"\b\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}(?:\.\d+)? \S+ \S+\[\d+\] (?:ERROR|FATAL) ")]
+    private static partial Regex DiagnosticTimestampPrefixRegex();
+
+    [GeneratedRegex(@"^Analytics-[0-9]{4}-[0-9]{2}-[0-9]{2}-09[0-1][0-9][0-9][0-9]")]
+    private static partial Regex DailyReportPrefixRegex();
+
+    [GeneratedRegex(@"\.[0-9]+\.ips\.ca\.synced$")]
+    private static partial Regex HostDailyReportSuffixRegex();
 }

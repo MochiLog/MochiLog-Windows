@@ -6,6 +6,12 @@ namespace MochiLog_Windows.Services;
 /// <summary>Bounded snapshots of split and compatibility logs; no original file is changed.</summary>
 public static class SupportLogExport
 {
+    private static readonly JsonSerializerOptions ManifestJsonOptions = new()
+    {
+        WriteIndented = true,
+        PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
+    };
+
     public sealed record Source(string Name, string Directory);
 
     public sealed record Diagnostic(string Name, byte[] Data);
@@ -25,26 +31,30 @@ public static class SupportLogExport
         Directory.CreateDirectory(directory);
         var files = new List<string>();
         var items = new List<Item>();
+        var seenNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var copyBuffer = new byte[64 * 1024];
         var remaining = maximumBytes;
+        void RecordItem(string name, string status, long bytes)
+        {
+            items.Add(new(name, status, bytes));
+            seenNames.Add(name);
+        }
         static bool ValidName(string name) =>
             name.Length is > 0 and <= 180
             && !name.StartsWith('.')
             && name.All(c => char.IsAsciiLetterOrDigit(c) || c is '-' or '.' or '_');
         bool Reserve(string name, long size)
         {
-            if (
-                !ValidName(name)
-                || items.Any(i => i.Name.Equals(name, StringComparison.OrdinalIgnoreCase))
-            )
+            if (!ValidName(name) || seenNames.Contains(name))
                 return false;
             if (size <= 0)
             {
-                items.Add(new(name, "missing-or-empty", 0));
+                RecordItem(name, "missing-or-empty", 0);
                 return false;
             }
             if (size > remaining || files.Count >= maximumFiles)
             {
-                items.Add(new(name, "omitted-export-limit", size));
+                RecordItem(name, "omitted-export-limit", size);
                 return false;
             }
             return true;
@@ -57,7 +67,7 @@ public static class SupportLogExport
                 var info = new FileInfo(source);
                 if (!info.Exists)
                 {
-                    items.Add(new(name, "missing", 0));
+                    RecordItem(name, "missing", 0);
                     return;
                 }
                 if (
@@ -65,7 +75,7 @@ public static class SupportLogExport
                     != 0
                 )
                 {
-                    items.Add(new(name, "not-a-regular-file", 0));
+                    RecordItem(name, "not-a-regular-file", 0);
                     return;
                 }
                 var size = info.Length;
@@ -83,25 +93,28 @@ public static class SupportLogExport
                     FileAccess.Write,
                     FileShare.Read
                 );
-                var buffer = new byte[64 * 1024];
                 long copied = 0;
                 while (copied < size)
                 {
-                    var count = input.Read(buffer, 0, (int)Math.Min(buffer.Length, size - copied));
+                    var count = input.Read(
+                        copyBuffer,
+                        0,
+                        (int)Math.Min(copyBuffer.Length, size - copied)
+                    );
                     if (count == 0)
                         throw new IOException("Source changed while taking snapshot");
-                    output.Write(buffer, 0, count);
+                    output.Write(copyBuffer, 0, count);
                     copied += count;
                 }
                 remaining -= (int)copied;
                 files.Add(target);
-                items.Add(new(name, "included-snapshot", copied));
+                RecordItem(name, "included-snapshot", copied);
             }
             catch (Exception e) when (e is IOException or UnauthorizedAccessException)
             {
                 if (File.Exists(target))
                     File.Delete(target);
-                items.Add(new(name, "read-failed", 0));
+                RecordItem(name, "read-failed", 0);
             }
         }
         var requestedDiagnostics = diagnostics.Take(65).ToArray();
@@ -113,7 +126,7 @@ public static class SupportLogExport
             File.WriteAllBytes(target, item.Data);
             remaining -= item.Data.Length;
             files.Add(target);
-            items.Add(new(item.Name, "included", item.Data.Length));
+            RecordItem(item.Name, "included", item.Data.Length);
         }
         var requestedDays = days.Take(4).ToArray();
         var selectedDays = requestedDays.Take(3).ToArray();
@@ -139,7 +152,7 @@ public static class SupportLogExport
                     if (Directory.Exists(folder))
                     {
                         if ((File.GetAttributes(folder) & FileAttributes.ReparsePoint) != 0)
-                            items.Add(new(folderName, "symbolic-directory-skipped", 0));
+                            RecordItem(folderName, "symbolic-directory-skipped", 0);
                         else
                         {
                             var count = 0;
@@ -162,15 +175,15 @@ public static class SupportLogExport
                                 }
                             }
                             if (count == 0)
-                                items.Add(new(folderName, "no-feature-files", 0));
+                                RecordItem(folderName, "no-feature-files", 0);
                         }
                     }
                     else
-                        items.Add(new(folderName, "missing-feature-directory", 0));
+                        RecordItem(folderName, "missing-feature-directory", 0);
                 }
                 catch (Exception e) when (e is IOException or UnauthorizedAccessException)
                 {
-                    items.Add(new(folderName, "directory-read-failed", 0));
+                    RecordItem(folderName, "directory-read-failed", 0);
                 }
                 AddFile(
                     Path.Combine(source.Directory, day + ".log"),
@@ -198,11 +211,7 @@ public static class SupportLogExport
                     items,
                     note = "Feature files are included when stored locally. Remote peers exchange the complete daily compatibility stream; original feature files may not exist on the receiving device. Missing/limited files are explicitly listed.",
                 },
-                new JsonSerializerOptions
-                {
-                    WriteIndented = true,
-                    PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
-                }
+                ManifestJsonOptions
             )
         );
         return [.. files, manifest];

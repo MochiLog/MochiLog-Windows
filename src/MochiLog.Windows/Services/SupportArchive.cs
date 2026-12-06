@@ -30,6 +30,7 @@ public static class SupportArchive
             {
                 created = true;
                 using var zip = new ZipArchive(output, ZipArchiveMode.Create);
+                var buffer = new byte[64 * 1024];
                 long total = 0;
                 foreach (var file in files)
                 {
@@ -57,7 +58,6 @@ public static class SupportArchive
                         FileShare.Read
                     );
                     using var target = zip.CreateEntry(name, CompressionLevel.Optimal).Open();
-                    var buffer = new byte[64 * 1024];
                     long copied = 0;
                     while (copied < size)
                     {

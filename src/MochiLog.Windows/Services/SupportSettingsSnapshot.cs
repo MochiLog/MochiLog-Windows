@@ -7,6 +7,11 @@ namespace MochiLog_Windows.Services;
 /// <summary>Explicit allowlist: never dump registry/preferences, credentials or pairing state.</summary>
 public static class SupportSettingsSnapshot
 {
+    private static readonly JsonSerializerOptions IndentedJsonOptions = new()
+    {
+        WriteIndented = true,
+    };
+
     public static byte[] Capture(int pairedDevices, int debugRetentionDays, int configuredPort)
     {
         var unavailable = new List<string>();
@@ -115,10 +120,7 @@ public static class SupportSettingsSnapshot
     public static byte[] Formatted(byte[] data)
     {
         using var document = JsonDocument.Parse(data);
-        return JsonSerializer.SerializeToUtf8Bytes(
-            document.RootElement,
-            new JsonSerializerOptions { WriteIndented = true }
-        );
+        return JsonSerializer.SerializeToUtf8Bytes(document.RootElement, IndentedJsonOptions);
     }
 
     public static byte[]? Extract(byte[] report)

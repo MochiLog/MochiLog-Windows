@@ -16,68 +16,104 @@
                 Style="{StaticResource TitleTextBlockStyle}"
                 AutomationProperties.AutomationId="PageHeading"
             />
-            <Border
-                Background="{ThemeResource CardBackgroundFillColorDefaultBrush}"
-                CornerRadius="18"
-                Padding="20"
-            >
+            <Border Style="{StaticResource CompanionCardStyle}">
                 <StackPanel Spacing="12">
-                    <ToggleSwitch x:Name="AutomaticUpdateToggle" />
-                    <TextBlock x:Name="AutomaticUpdateNote" TextWrapping="Wrap" Opacity="0.72" />
+                    <StackPanel Spacing="4">
+                        <ToggleSwitch x:Name="AutomaticUpdateToggle" />
+                        <TextBlock
+                            x:Name="AutomaticUpdateNote"
+                            TextWrapping="Wrap"
+                            Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                        />
+                    </StackPanel>
+                    <Border Style="{StaticResource CompanionDividerStyle}" />
                     <ToggleSwitch x:Name="StartupToggle" />
-                    <ToggleSwitch x:Name="TrayToggle" />
-                    <TextBlock x:Name="TrayStatus" TextWrapping="Wrap" Opacity="0.72" />
-                    <ToggleSwitch
-                        x:Name="ReleaseUiToggle"
-                        AutomationProperties.AutomationId="ReleaseUiToggle"
-                    />
-                    <TextBlock x:Name="ReleaseUiNote" TextWrapping="Wrap" Opacity="0.72" />
+                    <Border Style="{StaticResource CompanionDividerStyle}" />
+                    <StackPanel Spacing="4">
+                        <ToggleSwitch x:Name="TrayToggle" />
+                        <TextBlock
+                            x:Name="TrayStatus"
+                            TextWrapping="Wrap"
+                            Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                        />
+                    </StackPanel>
+                    <Border Style="{StaticResource CompanionDividerStyle}" />
+                    <StackPanel Spacing="4">
+                        <ToggleSwitch
+                            x:Name="ReleaseUiToggle"
+                            AutomationProperties.AutomationId="ReleaseUiToggle"
+                        />
+                        <TextBlock
+                            x:Name="ReleaseUiNote"
+                            TextWrapping="Wrap"
+                            Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                        />
+                    </StackPanel>
                 </StackPanel>
             </Border>
-            <Border
-                Background="{ThemeResource CardBackgroundFillColorDefaultBrush}"
-                CornerRadius="18"
-                Padding="20"
-            >
+            <Border Style="{StaticResource CompanionCardStyle}">
                 <StackPanel Spacing="12">
                     <TextBlock
                         x:Name="SupportTitle"
                         Style="{StaticResource SubtitleTextBlockStyle}"
                     />
-                    <TextBlock x:Name="SupportIntro" TextWrapping="Wrap" />
-                    <ComboBox
-                        x:Name="SupportDevicePicker"
-                        MinWidth="260"
-                        HorizontalAlignment="Left"
-                        SelectionChanged="SupportDeviceChanged"
-                    />
-                    <TextBox x:Name="NicknameBox" TextChanged="SupportTextChanged" />
-                    <TextBox x:Name="EmailBox" TextChanged="SupportTextChanged" />
-                    <TextBox
-                        x:Name="MessageBox"
-                        TextChanged="SupportTextChanged"
-                        AcceptsReturn="True"
+                    <TextBlock
+                        x:Name="SupportIntro"
                         TextWrapping="Wrap"
-                        Height="100"
+                        Foreground="{ThemeResource TextFillColorSecondaryBrush}"
                     />
+                    <StackPanel Spacing="12" MaxWidth="640" HorizontalAlignment="Left">
+                        <ComboBox
+                            x:Name="SupportDevicePicker"
+                            MinWidth="260"
+                            HorizontalAlignment="Left"
+                            SelectionChanged="SupportDeviceChanged"
+                        />
+                        <TextBox
+                            x:Name="NicknameBox"
+                            MinWidth="320"
+                            TextChanged="SupportTextChanged"
+                        />
+                        <TextBox
+                            x:Name="EmailBox"
+                            MinWidth="320"
+                            TextChanged="SupportTextChanged"
+                        />
+                        <TextBox
+                            x:Name="MessageBox"
+                            MinWidth="320"
+                            TextChanged="SupportTextChanged"
+                            AcceptsReturn="True"
+                            TextWrapping="Wrap"
+                            Height="100"
+                        />
+                    </StackPanel>
                     <TextBlock x:Name="IncidentTitle" />
                     <StackPanel Orientation="Horizontal" Spacing="10">
                         <CalendarDatePicker x:Name="IncidentDatePicker" />
                         <TimePicker x:Name="IncidentTimePicker" ClockIdentifier="24HourClock" />
                     </StackPanel>
-                    <TextBlock x:Name="IncidentHint" TextWrapping="Wrap" Opacity="0.72" />
-                    <TextBlock x:Name="PrivacyNote" TextWrapping="Wrap" Opacity="0.72" />
+                    <TextBlock
+                        x:Name="IncidentHint"
+                        TextWrapping="Wrap"
+                        Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                    />
+                    <TextBlock
+                        x:Name="PrivacyNote"
+                        TextWrapping="Wrap"
+                        Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                    />
                     <StackPanel Orientation="Horizontal" Spacing="10">
-                        <Button x:Name="ExportButton" Click="ExportClicked" />
+                        <Button
+                            x:Name="ExportButton"
+                            Click="ExportClicked"
+                            Style="{StaticResource AccentButtonStyle}"
+                        />
                         <Button x:Name="MailButton" Click="MailClicked" />
                     </StackPanel>
                 </StackPanel>
             </Border>
-            <Border
-                Background="{ThemeResource CardBackgroundFillColorDefaultBrush}"
-                CornerRadius="18"
-                Padding="20"
-            >
+            <Border Style="{StaticResource CompanionCardStyle}">
                 <StackPanel Spacing="12">
                     <TextBlock
                         x:Name="DebugTitle"
@@ -94,70 +130,82 @@
                             MinWidth="130"
                             SelectionChanged="RetentionChanged"
                         />
-                        <Button x:Name="DeleteDebugButton" Click="DeleteDebugClicked" />
+                        <Button
+                            x:Name="DeleteDebugButton"
+                            Click="DeleteDebugClicked"
+                            VerticalAlignment="Bottom"
+                        />
                     </StackPanel>
-                    <ComboBox
-                        x:Name="DebugCategoryPicker"
-                        MinWidth="230"
-                        HorizontalAlignment="Left"
-                        SelectionChanged="DebugCategoryChanged"
-                    />
-                    <ProgressRing
-                        x:Name="DebugLoading"
-                        IsActive="False"
-                        Width="24"
-                        Height="24"
-                        HorizontalAlignment="Left"
-                    />
-                    <ListView
-                        x:Name="DebugText"
-                        Height="190"
-                        SelectionMode="None"
-                        ItemTemplate="{StaticResource DiagnosticLineTemplate}"
-                        ItemContainerStyle="{StaticResource DiagnosticLineContainerStyle}"
-                    />
+                    <StackPanel Orientation="Horizontal" Spacing="10">
+                        <ComboBox
+                            x:Name="DebugCategoryPicker"
+                            MinWidth="230"
+                            HorizontalAlignment="Left"
+                            SelectionChanged="DebugCategoryChanged"
+                        />
+                        <ProgressRing
+                            x:Name="DebugLoading"
+                            IsActive="False"
+                            Visibility="Collapsed"
+                            Width="20"
+                            Height="20"
+                            VerticalAlignment="Bottom"
+                            Margin="0,0,0,6"
+                        />
+                    </StackPanel>
+                    <Border Style="{StaticResource CompanionInsetSurfaceStyle}" Padding="4">
+                        <ListView
+                            x:Name="DebugText"
+                            Height="210"
+                            SelectionMode="None"
+                            ItemTemplate="{StaticResource DiagnosticLineTemplate}"
+                            ItemContainerStyle="{StaticResource DiagnosticLineContainerStyle}"
+                        />
+                    </Border>
                     <StackPanel Orientation="Horizontal" Spacing="8">
                         <Button x:Name="CopyButton" Click="CopyClicked" />
                         <Button x:Name="RefreshDebugButton" Click="RefreshDebugClicked" />
                     </StackPanel>
                 </StackPanel>
             </Border>
-            <Border
-                Background="{ThemeResource CardBackgroundFillColorDefaultBrush}"
-                CornerRadius="18"
-                Padding="20"
-            >
+            <Border Style="{StaticResource CompanionCardStyle}">
                 <StackPanel Spacing="12">
                     <TextBlock
                         x:Name="PhoneTitle"
                         Style="{StaticResource SubtitleTextBlockStyle}"
                     />
-                    <ComboBox
-                        x:Name="PhoneDayPicker"
-                        MinWidth="150"
-                        HorizontalAlignment="Left"
-                        SelectionChanged="PhoneDayChanged"
-                    />
-                    <ComboBox
-                        x:Name="PhoneCategoryPicker"
-                        MinWidth="230"
-                        HorizontalAlignment="Left"
-                        SelectionChanged="DebugCategoryChanged"
-                    />
-                    <ProgressRing
-                        x:Name="PhoneLoading"
-                        IsActive="False"
-                        Width="24"
-                        Height="24"
-                        HorizontalAlignment="Left"
-                    />
-                    <ListView
-                        x:Name="PhoneText"
-                        Height="140"
-                        SelectionMode="None"
-                        ItemTemplate="{StaticResource DiagnosticLineTemplate}"
-                        ItemContainerStyle="{StaticResource DiagnosticLineContainerStyle}"
-                    />
+                    <StackPanel Orientation="Horizontal" Spacing="10">
+                        <ComboBox
+                            x:Name="PhoneDayPicker"
+                            MinWidth="150"
+                            HorizontalAlignment="Left"
+                            SelectionChanged="PhoneDayChanged"
+                        />
+                        <ComboBox
+                            x:Name="PhoneCategoryPicker"
+                            MinWidth="230"
+                            HorizontalAlignment="Left"
+                            SelectionChanged="DebugCategoryChanged"
+                        />
+                        <ProgressRing
+                            x:Name="PhoneLoading"
+                            IsActive="False"
+                            Visibility="Collapsed"
+                            Width="20"
+                            Height="20"
+                            VerticalAlignment="Bottom"
+                            Margin="0,0,0,6"
+                        />
+                    </StackPanel>
+                    <Border Style="{StaticResource CompanionInsetSurfaceStyle}" Padding="4">
+                        <ListView
+                            x:Name="PhoneText"
+                            Height="160"
+                            SelectionMode="None"
+                            ItemTemplate="{StaticResource DiagnosticLineTemplate}"
+                            ItemContainerStyle="{StaticResource DiagnosticLineContainerStyle}"
+                        />
+                    </Border>
                     <Button
                         x:Name="CopyPhoneButton"
                         Click="CopyPhoneClicked"
@@ -165,14 +213,14 @@
                     />
                 </StackPanel>
             </Border>
-            <Border
-                Background="{ThemeResource CardBackgroundFillColorDefaultBrush}"
-                CornerRadius="18"
-                Padding="20"
-            >
+            <Border Style="{StaticResource CompanionCardStyle}">
                 <StackPanel Spacing="8">
                     <TextBlock x:Name="HelpTitle" Style="{StaticResource SubtitleTextBlockStyle}" />
-                    <TextBlock x:Name="HelpContent" TextWrapping="Wrap" />
+                    <TextBlock
+                        x:Name="HelpContent"
+                        TextWrapping="Wrap"
+                        Foreground="{ThemeResource TextFillColorSecondaryBrush}"
+                    />
                 </StackPanel>
             </Border>
         </StackPanel>

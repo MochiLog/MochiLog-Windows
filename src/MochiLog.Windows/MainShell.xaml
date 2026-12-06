@@ -16,6 +16,7 @@
 
         <TitleBar
             x:Name="AppTitleBar"
+            Title="MochiLog Windows"
             BackRequested="TitleBar_BackRequested"
             IsBackButtonVisible="False"
             IsPaneToggleButtonVisible="True"

@@ -4,8 +4,10 @@ using System.Text.RegularExpressions;
 
 namespace MochiLog_Windows.Services;
 
-public sealed class CloudLogSharing
+public sealed partial class CloudLogSharing
 {
+    [GeneratedRegex("^ProxiedDevice-[a-fA-F0-9]+$")]
+    private static partial Regex ProxiedDeviceRegex();
     // Memory-only consent leases: no grant survives a PC restart.
     private readonly Dictionary<Guid, (string Scope, DateTimeOffset At)> grants = [];
     public Action<string>? Audit { get; set; }
@@ -20,7 +22,8 @@ public sealed class CloudLogSharing
     public static readonly TimeSpan Lease = TimeSpan.FromMinutes(15);
 
     public static bool ValidScope(string? scope) =>
-        scope is { Length: 64 } && scope.All(c => "0123456789abcdef".Contains(c));
+        scope is { Length: 64 }
+        && scope.All(static c => c is (>= '0' and <= '9') or (>= 'a' and <= 'f'));
 
     public void Update(Guid id, string? scope, DateTimeOffset now)
     {
@@ -49,10 +52,7 @@ public sealed class CloudLogSharing
             || token.Any(char.IsControl)
         )
             return false;
-        if (
-            p.Length == 3
-            && (p[0] != "Watch" || !Regex.IsMatch(p[1], "^ProxiedDevice-[a-fA-F0-9]+$"))
-        )
+        if (p.Length == 3 && (p[0] != "Watch" || !ProxiedDeviceRegex().IsMatch(p[1])))
             return false;
         var n = p[^1];
         return n.StartsWith("Analytics-", StringComparison.Ordinal)
@@ -130,10 +130,7 @@ public sealed class CloudLogSharing
         );
         if (File.Exists(queued))
             return queued;
-        return BatteryLogStorage
-            .List(phones)
-            .FirstOrDefault(row => !row.Pending && row.DeviceId == p.Origin && Base(row) == p.Base)
-            ?.Path;
+        return BatteryLogStorage.FindArchived(p.Origin, p.Base);
     }
 
     private static string ReceiptKey(string token, string digest)
@@ -155,13 +152,18 @@ public sealed class CloudLogSharing
             ?? [];
     }
 
+    /// <summary>ストリーム経由で SHA-256 ダイジェストを計算し、大きなファイルの一括メモリ確保を回避する。</summary>
+    private static string Sha256HexFile(string path)
+    {
+        using var stream = File.OpenRead(path);
+        return Convert.ToHexStringLower(SHA256.HashData(stream));
+    }
+
     public void Acknowledge(string token, string file, Guid recipient)
     {
         if (new FileInfo(file).Length > 64 * 1024 * 1024)
             throw new IOException("Shared log exceeds size limit");
-        var digest = Convert
-            .ToHexString(SHA256.HashData(File.ReadAllBytes(file)))
-            .ToLowerInvariant();
+        var digest = Sha256HexFile(file);
         var receipts = Receipts(recipient);
         receipts[ReceiptKey(token, digest)] = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
         foreach (
@@ -190,9 +192,7 @@ public sealed class CloudLogSharing
             && cached.Modified == info.LastWriteTimeUtc
         )
             return cached.Digest;
-        var digest = Convert
-            .ToHexString(SHA256.HashData(File.ReadAllBytes(path)))
-            .ToLowerInvariant();
+        var digest = Sha256HexFile(path);
         if (digests.Count >= 512)
             digests.Clear();
         digests[path] = (info.Length, info.LastWriteTimeUtc, digest);
@@ -219,10 +219,7 @@ public sealed class CloudLogSharing
                 || row.Size > 64 * 1024 * 1024
             )
                 continue;
-            var token = $"Shared::{scope}::{row.DeviceId:D}::{b}".Replace(
-                row.DeviceId.ToString("D"),
-                row.DeviceId.ToString("D").ToUpperInvariant()
-            );
+            var token = $"Shared::{scope}::{row.DeviceId.ToString("D").ToUpperInvariant()}::{b}";
             var digest = Digest(row.Path);
             if (!receipts.ContainsKey(ReceiptKey(token, digest)))
                 return (token, row.Path);

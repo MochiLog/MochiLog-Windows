@@ -17,6 +17,11 @@ from pymobiledevice3.remote.tunnel_service import (
 )
 from pymobiledevice3.services.crash_reports import CrashReportsManager
 
+PROXIED_DEVICE_PATTERN = re.compile(r"/ProxiedDevice-[a-fA-F0-9]+")
+REPORT_PATH_PATTERN = re.compile(
+    r"/(?:ProxiedDevice-[a-fA-F0-9]+/)?(?:Retired/)?Analytics-\d{4}-\d{2}-\d{2}-\d{6}[A-Za-z0-9._-]*\.ips\.ca\.synced"
+)
+
 
 async def run(arguments: argparse.Namespace) -> None:
     """Connect through the maintained library and perform one bounded operation."""
@@ -83,11 +88,12 @@ async def run(arguments: argparse.Namespace) -> None:
 
                 # Read independent directories independently. A failed archive
                 # listing must not hide today's current host or Watch reports.
+                root_set = set(root)
                 await add_directory("/", None, root)
-                if "/Retired" in root:
+                if "/Retired" in root_set:
                     await add_directory("/Retired", None)
                 for entry in root:
-                    if re.fullmatch(r"/ProxiedDevice-[a-fA-F0-9]+", entry):
+                    if PROXIED_DEVICE_PATTERN.fullmatch(entry):
                         phase = "accessory listing"
                         current = await add_directory(entry, entry[1:])
                         retired = entry + "/Retired"
@@ -103,10 +109,7 @@ async def run(arguments: argparse.Namespace) -> None:
                 results = []
                 for index, item in enumerate(items):
                     path = item["path"]
-                    if not isinstance(path, str) or not re.fullmatch(
-                        r"/(?:ProxiedDevice-[a-fA-F0-9]+/)?(?:Retired/)?Analytics-\d{4}-\d{2}-\d{2}-\d{6}[A-Za-z0-9._-]*\.ips\.ca\.synced",
-                        path,
-                    ):
+                    if not isinstance(path, str) or not REPORT_PATH_PATTERN.fullmatch(path):
                         raise ValueError("Invalid report path")
                     target_dir = os.path.join(arguments.output, str(index))
                     os.makedirs(target_dir, exist_ok=True)

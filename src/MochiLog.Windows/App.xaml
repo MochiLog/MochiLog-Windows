@@ -11,10 +11,54 @@
                 <XamlControlsResources xmlns="using:Microsoft.UI.Xaml.Controls" />
                 <!-- Other merged dictionaries here -->
             </ResourceDictionary.MergedDictionaries>
+            <ResourceDictionary.ThemeDictionaries>
+                <ResourceDictionary x:Key="Default">
+                    <SolidColorBrush x:Key="CompanionInfoBadgeBackground" Color="#243B82F6" />
+                    <SolidColorBrush x:Key="CompanionInfoAccentBrush" Color="#77B5FF" />
+                    <SolidColorBrush x:Key="CompanionSuccessBadgeBackground" Color="#223D8D55" />
+                    <SolidColorBrush x:Key="CompanionSuccessAccentBrush" Color="#62D69A" />
+                    <SolidColorBrush x:Key="CompanionWarningBadgeBackground" Color="#26E09F3E" />
+                    <SolidColorBrush x:Key="CompanionWarningAccentBrush" Color="#FFB74D" />
+                </ResourceDictionary>
+                <ResourceDictionary x:Key="Light">
+                    <SolidColorBrush x:Key="CompanionInfoBadgeBackground" Color="#180067C0" />
+                    <SolidColorBrush x:Key="CompanionInfoAccentBrush" Color="#005FB8" />
+                    <SolidColorBrush x:Key="CompanionSuccessBadgeBackground" Color="#180F7B0F" />
+                    <SolidColorBrush x:Key="CompanionSuccessAccentBrush" Color="#0F7B0F" />
+                    <SolidColorBrush x:Key="CompanionWarningBadgeBackground" Color="#1C9D5D00" />
+                    <SolidColorBrush x:Key="CompanionWarningAccentBrush" Color="#9D5D00" />
+                </ResourceDictionary>
+                <ResourceDictionary x:Key="HighContrast">
+                    <SolidColorBrush
+                        x:Key="CompanionInfoBadgeBackground"
+                        Color="{ThemeResource SystemColorWindowColor}"
+                    />
+                    <SolidColorBrush
+                        x:Key="CompanionInfoAccentBrush"
+                        Color="{ThemeResource SystemColorHighlightColor}"
+                    />
+                    <SolidColorBrush
+                        x:Key="CompanionSuccessBadgeBackground"
+                        Color="{ThemeResource SystemColorWindowColor}"
+                    />
+                    <SolidColorBrush
+                        x:Key="CompanionSuccessAccentBrush"
+                        Color="{ThemeResource SystemColorWindowTextColor}"
+                    />
+                    <SolidColorBrush
+                        x:Key="CompanionWarningBadgeBackground"
+                        Color="{ThemeResource SystemColorWindowColor}"
+                    />
+                    <SolidColorBrush
+                        x:Key="CompanionWarningAccentBrush"
+                        Color="{ThemeResource SystemColorHighlightColor}"
+                    />
+                </ResourceDictionary>
+            </ResourceDictionary.ThemeDictionaries>
             <DataTemplate x:Key="DiagnosticLineTemplate">
                 <TextBlock
                     Text="{Binding}"
-                    FontFamily="Consolas"
+                    FontFamily="Cascadia Mono, Consolas"
                     FontSize="12"
                     TextWrapping="Wrap"
                     IsTextSelectionEnabled="True"
@@ -22,8 +66,26 @@
             </DataTemplate>
             <Style x:Key="DiagnosticLineContainerStyle" TargetType="ListViewItem">
                 <Setter Property="HorizontalContentAlignment" Value="Stretch" />
-                <Setter Property="Padding" Value="4,0" />
+                <Setter Property="Padding" Value="6,1" />
                 <Setter Property="MinHeight" Value="0" />
+            </Style>
+            <Style x:Key="CompanionCardStyle" TargetType="Border">
+                <Setter Property="Background" Value="{ThemeResource CardBackgroundFillColorDefaultBrush}" />
+                <Setter Property="BorderBrush" Value="{ThemeResource CardStrokeColorDefaultBrush}" />
+                <Setter Property="BorderThickness" Value="1" />
+                <Setter Property="CornerRadius" Value="16" />
+                <Setter Property="Padding" Value="22" />
+            </Style>
+            <Style x:Key="CompanionInsetSurfaceStyle" TargetType="Border">
+                <Setter Property="Background" Value="{ThemeResource LayerFillColorDefaultBrush}" />
+                <Setter Property="BorderBrush" Value="{ThemeResource CardStrokeColorDefaultBrush}" />
+                <Setter Property="BorderThickness" Value="1" />
+                <Setter Property="CornerRadius" Value="10" />
+            </Style>
+            <Style x:Key="CompanionDividerStyle" TargetType="Border">
+                <Setter Property="Height" Value="1" />
+                <Setter Property="Background" Value="{ThemeResource DividerStrokeColorDefaultBrush}" />
+                <Setter Property="HorizontalAlignment" Value="Stretch" />
             </Style>
             <Style x:Key="CompanionPageScrollStyle" TargetType="ScrollViewer">
                 <Setter Property="HorizontalContentAlignment" Value="Stretch" />

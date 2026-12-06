@@ -224,11 +224,55 @@ public static class BatteryLogStorage
         }
     }
 
+    /// <summary>単一端末分のキューとアーカイブのみを走査してログ一覧を返す。</summary>
+    public static IReadOnlyList<StoredBatteryLog> List(PairedPhone phone)
+    {
+        lock (Gate)
+        {
+            var rows = new List<StoredBatteryLog>();
+            Scan(
+                TransferServer.QueuePath(phone),
+                phone.PhysicalDeviceId,
+                phone.Name,
+                true,
+                rows
+            );
+            var deviceArchive = System.IO.Path.Combine(
+                ArchiveRoot,
+                phone.PhysicalDeviceId.ToString("D").ToUpperInvariant()
+            );
+            Scan(deviceArchive, phone.PhysicalDeviceId, phone.Name, false, rows);
+            return rows.OrderByDescending(row => row.StoredAt).ToArray();
+        }
+    }
+
+    /// <summary>端末 ID とベーストークンからアーカイブ済みファイルのパスを O(1) で直接解決する。</summary>
+    internal static string? FindArchived(Guid deviceId, string baseToken)
+    {
+        var deviceArchive = System.IO.Path.GetFullPath(
+            System.IO.Path.Combine(ArchiveRoot, deviceId.ToString("D").ToUpperInvariant())
+        );
+        var candidate = System.IO.Path.GetFullPath(
+            System.IO.Path.Combine(
+                deviceArchive,
+                baseToken.Replace("::", System.IO.Path.DirectorySeparatorChar.ToString())
+            )
+        );
+        if (
+            !candidate.StartsWith(
+                deviceArchive + System.IO.Path.DirectorySeparatorChar,
+                StringComparison.OrdinalIgnoreCase
+            )
+        )
+            return null;
+        return File.Exists(candidate) ? candidate : null;
+    }
+
     public static bool HasRequiredDailyLogs(PairedPhone phone, string day)
     {
         try
         {
-            return HasRequiredDailyLogs(phone.Model, List([phone]), day, Receipts(phone));
+            return HasRequiredDailyLogs(phone.Model, List(phone), day, Receipts(phone));
         }
         catch (IOException)
         {
@@ -304,29 +348,29 @@ public static class BatteryLogStorage
         List<StoredBatteryLog> rows
     )
     {
-        if (!Directory.Exists(root))
+        var directory = new DirectoryInfo(root);
+        if (!directory.Exists)
             return;
+        var idPrefix =
+            (pending ? "pending/" : "archive/")
+            + deviceId.ToString("D").ToUpperInvariant()
+            + "/";
         foreach (
-            var file in Directory.EnumerateFiles(
-                root,
+            var info in directory.EnumerateFiles(
                 "Analytics-*.ips.ca.synced",
                 SearchOption.AllDirectories
             )
         )
         {
             var parts = System
-                .IO.Path.GetRelativePath(root, file)
+                .IO.Path.GetRelativePath(root, info.FullName)
                 .Split(System.IO.Path.DirectorySeparatorChar);
             if (parts.Length is not (2 or 3) || parts[0] is not ("Host" or "Watch"))
                 continue;
-            var info = new FileInfo(file);
             rows.Add(
                 new StoredBatteryLog(
-                    (pending ? "pending/" : "archive/")
-                        + deviceId.ToString("D").ToUpperInvariant()
-                        + "/"
-                        + string.Join('/', parts),
-                    file,
+                    idPrefix + string.Join('/', parts),
+                    info.FullName,
                     deviceId,
                     deviceName,
                     parts[0],
@@ -408,30 +452,34 @@ public static class BatteryLogStorage
 
     private static void PruneLocked()
     {
-        if (!Directory.Exists(ArchiveRoot))
+        var archiveDirectory = new DirectoryInfo(ArchiveRoot);
+        if (!archiveDirectory.Exists)
             return;
         var cutoff = DateTime.UtcNow.AddMonths(-Math.Clamp(_settings.RetentionMonths, 1, 60));
         var retained = new List<FileInfo>();
+        long total = 0;
         foreach (
-            var path in Directory.EnumerateFiles(
-                ArchiveRoot,
+            var file in archiveDirectory.EnumerateFiles(
                 "Analytics-*.ips.ca.synced",
                 SearchOption.AllDirectories
             )
         )
         {
-            var file = new FileInfo(path);
             if (file.LastWriteTimeUtc < cutoff)
                 file.Delete();
             else
+            {
                 retained.Add(file);
+                total += file.Length;
+            }
         }
-        var total = retained.Sum(file => file.Length);
         var limit = (long)Math.Clamp(_settings.LimitMB, 100, 100_000) * 1_000_000;
-        foreach (
-            var file in retained.OrderBy(file => file.LastWriteTimeUtc).Where(_ => total > limit)
-        )
+        if (total <= limit)
+            return;
+        foreach (var file in retained.OrderBy(file => file.LastWriteTimeUtc))
         {
+            if (total <= limit)
+                break;
             file.Delete();
             total -= file.Length;
         }

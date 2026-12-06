@@ -1,27 +1,32 @@
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
+using System.Text.RegularExpressions;
 using System.Xml;
 using System.Xml.Linq;
 
 namespace MochiLog_Windows.Services;
 
-public static class LocalDiagnosticsPairing
+public static partial class LocalDiagnosticsPairing
 {
+    private static readonly byte[] UnavailableResponse = JsonSerializer.SerializeToUtf8Bytes(
+        new
+        {
+            type = "local-diagnostics-pairing",
+            version = 1,
+            unavailable = true,
+        }
+    );
+
+    [GeneratedRegex("^[A-Fa-f0-9-]{16,64}$")]
+    private static partial Regex UdidRegex();
+
     public static byte[] Control(PairedPhone phone)
     {
-        static byte[] Unavailable() =>
-            JsonSerializer.SerializeToUtf8Bytes(
-                new
-                {
-                    type = "local-diagnostics-pairing",
-                    version = 1,
-                    unavailable = true,
-                }
-            );
+        static byte[] Unavailable() => UnavailableResponse.ToArray();
         try
         {
-            if (!System.Text.RegularExpressions.Regex.IsMatch(phone.Udid, "^[A-Fa-f0-9-]{16,64}$"))
+            if (!UdidRegex().IsMatch(phone.Udid))
                 return Unavailable();
             var path = Path.Combine(
                 Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),

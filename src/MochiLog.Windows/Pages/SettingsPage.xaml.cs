@@ -15,9 +15,11 @@ public sealed partial class SettingsPage : Page
     private readonly CompanionRuntime _runtime = CompanionRuntime.Shared;
 
     private bool _rendering;
+    private bool _ready;
     private string _debugContent = "";
     private string _phoneContent = "";
     private int _logGeneration;
+    private int _renderQueued;
     private bool _loaded;
     private string? _logRequestKey;
 
@@ -72,6 +74,7 @@ public sealed partial class SettingsPage : Page
         CopyPhoneButton.Content = UiText.Get("win_copy");
         HelpTitle.Text = UiText.Get("win_help");
         HelpContent.Text = UiText.Get("win_help_content");
+        _ready = true;
         Loaded += (_, _) =>
         {
             _loaded = true;
@@ -84,10 +87,25 @@ public sealed partial class SettingsPage : Page
             _logGeneration++;
             _logRequestKey = null;
             _runtime.Changed -= RuntimeChanged;
+            Interlocked.Exchange(ref _renderQueued, 0);
         };
     }
 
-    private void RuntimeChanged() => DispatcherQueue.TryEnqueue(Render);
+    /// <summary>高頻度なランタイム通知を UI スレッド 1 回の再描画へ合流させる。</summary>
+    private void RuntimeChanged()
+    {
+        if (!_loaded || Interlocked.Exchange(ref _renderQueued, 1) != 0)
+            return;
+        if (
+            !DispatcherQueue.TryEnqueue(() =>
+            {
+                Interlocked.Exchange(ref _renderQueued, 0);
+                if (_loaded)
+                    Render();
+            })
+        )
+            Interlocked.Exchange(ref _renderQueued, 0);
+    }
 
     private void UpdateTrayStatus()
     {
@@ -124,10 +142,7 @@ public sealed partial class SettingsPage : Page
                     : labels.Length > 0 ? 0
                     : -1;
             }
-            MailButton.IsEnabled =
-                !string.IsNullOrWhiteSpace(NicknameBox.Text)
-                && !string.IsNullOrWhiteSpace(EmailBox.Text)
-                && !string.IsNullOrWhiteSpace(MessageBox.Text);
+            UpdateMailButtonState();
         }
         finally
         {
@@ -135,6 +150,15 @@ public sealed partial class SettingsPage : Page
         }
         if (_loaded)
             _ = ReloadLogsAsync();
+    }
+
+    /// <summary>サポート入力欄の変更時のみ軽量にメール送信ボタンの有効状態を更新する。</summary>
+    private void UpdateMailButtonState()
+    {
+        MailButton.IsEnabled =
+            !string.IsNullOrWhiteSpace(NicknameBox.Text)
+            && !string.IsNullOrWhiteSpace(EmailBox.Text)
+            && !string.IsNullOrWhiteSpace(MessageBox.Text);
     }
 
     // Runtime status changes must not repeatedly read and parse multi-MB logs on
@@ -154,6 +178,7 @@ public sealed partial class SettingsPage : Page
         var generation = ++_logGeneration;
         CopyButton.IsEnabled = CopyPhoneButton.IsEnabled = false;
         DebugLoading.IsActive = PhoneLoading.IsActive = true;
+        DebugLoading.Visibility = PhoneLoading.Visibility = Visibility.Visible;
         try
         {
             var snapshot = await Task.Run(() =>
@@ -172,27 +197,33 @@ public sealed partial class SettingsPage : Page
                 var phoneRaw = selectedPhoneDay is not null
                     ? _runtime.PhoneDebugForDay(phone, selectedPhoneDay)
                     : _runtime.PhoneDiagnosticsText(phone);
-                var categories = DiagnosticLogViewer.Categories(raw);
-                var phoneCategories = DiagnosticLogViewer.Categories(phoneRaw);
-                var selectedCategory = categories.Contains(category) ? category : null;
-                var selectedPhoneCategory = phoneCategories.Contains(phoneCategory)
-                    ? phoneCategory
-                    : null;
-                var text = DiagnosticLogViewer.Text(raw, selectedCategory);
-                var phoneText = DiagnosticLogViewer.Text(phoneRaw, selectedPhoneCategory);
+                var inspected = DiagnosticLogViewer.Inspect(raw, category);
+                var selectedCategory =
+                    category is not null && inspected.Categories.Contains(category)
+                        ? category
+                        : null;
+                if (category is not null && selectedCategory is null)
+                    inspected = DiagnosticLogViewer.Inspect(raw, null);
+                var phoneInspected = DiagnosticLogViewer.Inspect(phoneRaw, phoneCategory);
+                var selectedPhoneCategory =
+                    phoneCategory is not null && phoneInspected.Categories.Contains(phoneCategory)
+                        ? phoneCategory
+                        : null;
+                if (phoneCategory is not null && selectedPhoneCategory is null)
+                    phoneInspected = DiagnosticLogViewer.Inspect(phoneRaw, null);
                 return (
                     days,
                     phoneDays,
                     selectedDay,
                     selectedPhoneDay,
-                    categories,
-                    phoneCategories,
+                    categories: inspected.Categories,
+                    phoneCategories: phoneInspected.Categories,
                     selectedCategory,
                     selectedPhoneCategory,
-                    text,
-                    phoneText,
-                    lines: DiagnosticLines(text),
-                    phoneLines: DiagnosticLines(phoneText)
+                    text: inspected.FilteredText,
+                    phoneText: phoneInspected.FilteredText,
+                    lines: inspected.Lines,
+                    phoneLines: phoneInspected.Lines
                 );
             });
             if (!_loaded || generation != _logGeneration)
@@ -236,6 +267,7 @@ public sealed partial class SettingsPage : Page
             if (_loaded && generation == _logGeneration)
             {
                 DebugLoading.IsActive = PhoneLoading.IsActive = false;
+                DebugLoading.Visibility = PhoneLoading.Visibility = Visibility.Collapsed;
                 CopyButton.IsEnabled = _debugContent.Length > 0;
                 CopyPhoneButton.IsEnabled = _phoneContent.Length > 0;
             }
@@ -276,10 +308,6 @@ public sealed partial class SettingsPage : Page
             Render();
     }
 
-    // ListView virtualizes the visible rows; copying retains the complete original text.
-    private static string[] DiagnosticLines(string content) =>
-        content.Replace("\r\n", "\n").Replace('\r', '\n').Split('\n');
-
     private PairedPhone? SelectedPhone() =>
         SupportDevicePicker.SelectedIndex is >= 0 and var index
         && index < _runtime.State.Phones.Count
@@ -288,7 +316,8 @@ public sealed partial class SettingsPage : Page
 
     private void SupportDeviceChanged(object sender, SelectionChangedEventArgs args) => Render();
 
-    private void SupportTextChanged(object sender, TextChangedEventArgs args) => Render();
+    private void SupportTextChanged(object sender, TextChangedEventArgs args) =>
+        UpdateMailButtonState();
 
     private void RefreshDebugClicked(object sender, RoutedEventArgs args)
     {
@@ -310,9 +339,13 @@ public sealed partial class SettingsPage : Page
 
     private async void RetentionChanged(object sender, SelectionChangedEventArgs args)
     {
+        if (!_ready || !_loaded)
+            return;
         if (RetentionPicker.SelectedItem is int days && _runtime is not null)
         {
             await Task.Run(() => _runtime.DebugRetentionDays = days);
+            if (!_loaded)
+                return;
             _logRequestKey = null;
             Render();
         }
@@ -332,6 +365,8 @@ public sealed partial class SettingsPage : Page
         if (result != ContentDialogResult.Primary)
             return;
         await Task.Run(() => _runtime.DeleteDebugLogs());
+        if (!_loaded)
+            return;
         _logRequestKey = null;
         Render();
     }
