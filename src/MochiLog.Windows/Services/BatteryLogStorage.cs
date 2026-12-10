@@ -134,6 +134,7 @@ public static class BatteryLogStorage
         lock (Gate)
         {
             var resendMarker = file + ".force-resend";
+            var autoRepairMarker = file + ".auto-repair";
             var queue = System.IO.Path.GetFullPath(TransferServer.QueuePath(phone));
             var source = System.IO.Path.GetFullPath(file);
             if (
@@ -166,6 +167,7 @@ public static class BatteryLogStorage
             {
                 File.Delete(file);
                 File.Delete(resendMarker);
+                File.Delete(autoRepairMarker);
                 return;
             }
             var destination = System.IO.Path.Combine(
@@ -182,6 +184,7 @@ public static class BatteryLogStorage
                 File.SetLastWriteTimeUtc(destination, DateTime.UtcNow);
             }
             File.Delete(resendMarker);
+            File.Delete(autoRepairMarker);
             PruneLocked();
         }
     }
@@ -482,6 +485,10 @@ public static class BatteryLogStorage
                     var forceMarker = destination + ".force-resend";
                     if (!File.Exists(forceMarker))
                         File.WriteAllBytes(forceMarker, []);
+                    // スマホ側で自動修復の進捗バナーを表示できるよう、自動修復由来マーカーを付与する
+                    var autoRepairMarker = destination + ".auto-repair";
+                    if (!File.Exists(autoRepairMarker))
+                        File.WriteAllBytes(autoRepairMarker, []);
                     queued++;
                 }
             }

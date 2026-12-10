@@ -1,4 +1,5 @@
 using System.Buffers.Binary;
+using System.Globalization;
 using System.Net;
 using System.Net.NetworkInformation;
 using System.Net.Sockets;
@@ -1080,7 +1081,7 @@ public sealed partial class TransferServer : IDisposable
             // Only completed, classified files are transferable. A batch
             // collector may be writing into .staging-* under this queue.
             var queueRoot = QueuePath(phone);
-            string? NextFile() =>
+            List<string> PendingFiles() =>
                 new[] { "Host", "Watch" }
                     .SelectMany(kind =>
                         Directory.Exists(Path.Combine(queueRoot, kind))
@@ -1092,7 +1093,7 @@ public sealed partial class TransferServer : IDisposable
                             : []
                     )
                     .Order(StringComparer.Ordinal)
-                    .FirstOrDefault();
+                    .ToList();
             var offerEnabled =
                 Get(request, "offerVersion") == "1"
                 && TryHex(Get(request, "offerMAC"), out var offerMac)
@@ -1215,7 +1216,8 @@ public sealed partial class TransferServer : IDisposable
                 StatusChanged?.Invoke(
                     $"{phone.Name}: preflight decision rejected for {CloudLogSharing.DebugLabel(rejectedToken)}; authentication or token invalid"
                 );
-            var own = NextFile();
+            var ownPending = PendingFiles();
+            var own = ownPending.FirstOrDefault();
             var shared =
                 own is null
                 && secure
@@ -1247,8 +1249,10 @@ public sealed partial class TransferServer : IDisposable
             {
                 var digest = Sha256HexFile(next);
                 var forced = File.Exists(next + ".force-resend");
+                var isAutoRepair = own is not null && File.Exists(next + ".auto-repair");
+                var remainingCount = own is not null ? ownPending.Count : 1;
                 StatusChanged?.Invoke(
-                    $"{phone.Name}: preflight offer {CloudLogSharing.DebugLabel(token)}; SHA-256 {digest[..12]}; bytes={nextLength}; forced={forced}"
+                    $"{phone.Name}: preflight offer {CloudLogSharing.DebugLabel(token)}; SHA-256 {digest[..12]}; bytes={nextLength}; forced={forced}; remaining={remainingCount}; repair={isAutoRepair}"
                 );
                 var sourceId = CloudLogSharing.Parse(token)?.Origin ?? physicalId;
                 var sourceModel =
@@ -1256,16 +1260,18 @@ public sealed partial class TransferServer : IDisposable
                 StatusChanged?.Invoke(
                     $"Import identity offer: source={sourceId:D}, recipient={physicalId:D}, model={sourceModel}"
                 );
-                var offer = JsonSerializer.SerializeToUtf8Bytes(
-                    new
-                    {
-                        type = "file-offer",
-                        token,
-                        sha256 = digest,
-                        sourceModel,
-                        force = forced ? "true" : "false",
-                    }
-                );
+                var offerPayload = new Dictionary<string, string>
+                {
+                    ["type"] = "file-offer",
+                    ["token"] = token,
+                    ["sha256"] = digest,
+                    ["sourceModel"] = sourceModel,
+                    ["force"] = forced ? "true" : "false",
+                    ["queueRemaining"] = remainingCount.ToString(CultureInfo.InvariantCulture),
+                };
+                if (isAutoRepair)
+                    offerPayload["repairMode"] = "true";
+                var offer = JsonSerializer.SerializeToUtf8Bytes(offerPayload);
                 return EncryptLog(phone.Secret, hostId, physicalId, nonce, "", offer);
             }
             var filename = Encoding.UTF8.GetBytes(token);
