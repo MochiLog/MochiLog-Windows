@@ -970,8 +970,29 @@ public sealed partial class TransferServer : IDisposable
                     return null;
                 }
             }
+            if (secure && Get(request, "reimportRepairVersion") == "1")
+            {
+                var repairQueued = BatteryLogStorage.RequeueArchiveForRepairIfNeeded(phone, "1");
+                if (repairQueued > 0)
+                    StatusChanged?.Invoke(
+                        $"{phone.Name}: queued {repairQueued} archived log(s) for automatic reimport repair"
+                    );
+            }
+            var hasPendingBeforePause = Directory.Exists(QueuePath(phone))
+                && new[] { "Host", "Watch" }.Any(kind =>
+                {
+                    var dir = Path.Combine(QueuePath(phone), kind);
+                    return Directory.Exists(dir)
+                        && Directory.EnumerateFiles(
+                                dir,
+                                "Analytics-*.ips.ca.synced",
+                                SearchOption.AllDirectories
+                            )
+                            .Any();
+                });
             if (
-                Get(request, "dailyPauseUntil") is { } untilText
+                !hasPendingBeforePause
+                && Get(request, "dailyPauseUntil") is { } untilText
                 && long.TryParse(untilText, out var untilSeconds)
                 && untilSeconds > now.ToUnixTimeSeconds()
                 && untilSeconds <= now.AddHours(26).ToUnixTimeSeconds()
@@ -996,6 +1017,7 @@ public sealed partial class TransferServer : IDisposable
                     {
                         type = "daily-pause-ack",
                         cloudSharingVersion = "1",
+                        reimportRepairVersion = "1",
                         until = untilText,
                     }
                 );
@@ -1019,7 +1041,12 @@ public sealed partial class TransferServer : IDisposable
                         + $"trigger=authenticated mobile request at {DateTimeOffset.Now:O}"
                 );
                 var control = JsonSerializer.SerializeToUtf8Bytes(
-                    new { type = "daily-resume-ack", cloudSharingVersion = "1" }
+                    new
+                    {
+                        type = "daily-resume-ack",
+                        cloudSharingVersion = "1",
+                        reimportRepairVersion = "1",
+                    }
                 );
                 return EncryptControl(phone.Secret, hostId, physicalId, nonce, control);
             }
@@ -1288,6 +1315,7 @@ public sealed partial class TransferServer : IDisposable
         if (json is null)
             return content;
         json["cloudSharingVersion"] = "1";
+        json["reimportRepairVersion"] = "1";
         return JsonSerializer.SerializeToUtf8Bytes(json);
     }
 

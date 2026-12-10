@@ -444,6 +444,64 @@ public static class BatteryLogStorage
         }
     }
 
+    /// <summary>
+    /// 修復対応版モバイルアプリとの初回接続時に、保管庫の過去ログを1回だけ強制再送キューへ投入します。
+    /// 完了マーカーが存在する場合は再投入せず、複数回接続されても安全に冪等動作します。
+    /// </summary>
+    public static int RequeueArchiveForRepairIfNeeded(PairedPhone phone, string version = "1")
+    {
+        lock (Gate)
+        {
+            var deviceKey = phone.PhysicalDeviceId.ToString("D").ToUpperInvariant();
+            var markerPath = System.IO.Path.Combine(
+                StateStore.Root,
+                $"archive-repair-v{version}-{deviceKey}.json"
+            );
+            if (File.Exists(markerPath))
+                return 0;
+
+            var archivedRoot = System.IO.Path.Combine(ArchiveRoot, deviceKey);
+            var queueRoot = TransferServer.QueuePath(phone);
+            var queued = 0;
+
+            if (Directory.Exists(archivedRoot))
+            {
+                foreach (
+                    var file in Directory.EnumerateFiles(
+                        archivedRoot,
+                        "Analytics-*.ips.ca.synced",
+                        SearchOption.AllDirectories
+                    )
+                )
+                {
+                    var relative = System.IO.Path.GetRelativePath(archivedRoot, file);
+                    var destination = System.IO.Path.Combine(queueRoot, relative);
+                    Directory.CreateDirectory(System.IO.Path.GetDirectoryName(destination)!);
+                    if (!File.Exists(destination))
+                        File.Copy(file, destination);
+                    var forceMarker = destination + ".force-resend";
+                    if (!File.Exists(forceMarker))
+                        File.WriteAllBytes(forceMarker, []);
+                    queued++;
+                }
+            }
+
+            Directory.CreateDirectory(StateStore.Root);
+            var payload = JsonSerializer.SerializeToUtf8Bytes(
+                new
+                {
+                    version,
+                    requeued = queued,
+                    completedAt = DateTimeOffset.UtcNow.ToString("O"),
+                }
+            );
+            var tempPath = markerPath + ".tmp";
+            File.WriteAllBytes(tempPath, payload);
+            File.Move(tempPath, markerPath, overwrite: true);
+            return queued;
+        }
+    }
+
     public static void Prune()
     {
         lock (Gate)
