@@ -28,8 +28,20 @@ jobs:
       MOCHILOG_COLLECTOR_COLD_BUILD: ${{ inputs.cold_compile && '1' || '0' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      - name: Restore compiled collector distribution cache
+        id: collector-dist-cache
         if: ${{ !inputs.cold_compile }}
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            Build/Collector
+            Build/Licenses/Python
+            Build/collector-build-metrics.json
+            Build/Nuitka/compilation-report.xml
+          key: collector-dist-v1-${{ runner.os }}-${{ runner.arch }}-py313-${{ hashFiles('requirements-build.txt', '*.py', 'scripts/build-collector.ps1', 'scripts/compile-collector.py', 'scripts/collector.nuitka-package.config.yml', 'scripts/collect-licenses.py', 'scripts/make-assets.py', 'assets/MochiLogIcon.png') }}
+      - name: Restore Nuitka intermediate compiler cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: ${{ !inputs.cold_compile && steps.collector-dist-cache.outputs.cache-hit != 'true' }}
         with:
           path: Build/CompilerCache
           # Cache entries are immutable. Save the refreshed compiler outputs on
@@ -38,6 +50,13 @@ jobs:
           restore-keys: |
             collector-${{ runner.os }}-${{ runner.arch }}-py313-${{ hashFiles('requirements-build.txt', '*.py', 'scripts/compile-collector.py', 'scripts/collector.nuitka-package.config.yml') }}-
             collector-${{ runner.os }}-${{ runner.arch }}-py313-
+      - name: Restore NuGet packages cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.nuget/packages
+          key: nuget-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('**/*.csproj') }}
+          restore-keys: |
+            nuget-v1-${{ runner.os }}-${{ runner.arch }}-
       - uses: actions/setup-dotnet@0f4a354dd5547a28c70b7853dbd95d5b67886e73 # v6.1.0
         with:
           dotnet-version: 11.0.x
@@ -46,16 +65,50 @@ jobs:
           python-version: '3.13'
       - name: Select compiler parallelism from runner resources
         run: python scripts/compiler-resources.py --github-env
-      - name: Verify lossless Python transport
-        run: python -m unittest discover -s tests -p 'test_*.py'
-      - name: Verify encrypted transfer protocol
-        run: dotnet run --project tests/ProtocolTests/ProtocolTests.csproj -c Release
-      - name: Verify complete support export
-        run: dotnet run --project tests/SupportExportTests/SupportExportTests.csproj -c Release
-      - name: Install installer compiler
-        run: choco install innosetup --yes --no-progress
+      - name: Verify Python transport, transfer protocol, and support export (parallel)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $repoRoot = (Get-Location).Path
+          $tasks = @(
+            @{ Name = "python-transport"; Script = { param($root) Set-Location $root; & python -m unittest discover -s tests -p 'test_*.py' 2>&1; if ($LASTEXITCODE -ne 0) { throw "Exit $LASTEXITCODE" } } },
+            @{ Name = "protocol-tests";   Script = { param($root) Set-Location $root; & dotnet run --project tests/ProtocolTests/ProtocolTests.csproj -c Release 2>&1; if ($LASTEXITCODE -ne 0) { throw "Exit $LASTEXITCODE" } } },
+            @{ Name = "support-export";   Script = { param($root) Set-Location $root; & dotnet run --project tests/SupportExportTests/SupportExportTests.csproj -c Release 2>&1; if ($LASTEXITCODE -ne 0) { throw "Exit $LASTEXITCODE" } } }
+          )
+          $jobs = foreach ($task in $tasks) {
+            [PSCustomObject]@{
+              Name = $task.Name
+              Job  = Start-Job -ScriptBlock $task.Script -ArgumentList $repoRoot
+            }
+          }
+          $failed = $false
+          foreach ($entry in $jobs) {
+            Wait-Job -Job $entry.Job | Out-Null
+            $output = Receive-Job -Job $entry.Job -ErrorAction SilentlyContinue -ErrorVariable jobErr
+            if ($entry.Job.State -eq "Completed" -and -not $jobErr) {
+              Write-Output "=== PASS: $($entry.Name) ==="
+              $output | ForEach-Object { Write-Output $_ }
+            } else {
+              Write-Error "=== FAIL: $($entry.Name) ===" -ErrorAction Continue
+              $output | ForEach-Object { Write-Output $_ }
+              if ($jobErr) { $jobErr | ForEach-Object { Write-Output $_ } }
+              $failed = $true
+            }
+            Remove-Job -Job $entry.Job -Force
+          }
+          if ($failed) { exit 1 }
+      - name: Ensure installer compiler is installed
+        shell: pwsh
+        run: |
+          if (-not (Test-Path 'C:\Program Files (x86)\Inno Setup 6\ISCC.exe')) {
+            choco install innosetup --yes --no-progress
+          } else {
+            Write-Output "Inno Setup 6 already installed."
+          }
       - name: Build self-contained installer
         shell: pwsh
+        env:
+          MOCHILOG_COLLECTOR_CACHE_HIT: ${{ steps.collector-dist-cache.outputs.cache-hit == 'true' && '1' || '0' }}
         run: |
           ./scripts/build-installer.ps1 -Python python -CompilerJobs $env:MOCHILOG_COMPILER_JOBS `
             -InnoCompiler 'C:\Program Files (x86)\Inno Setup 6\ISCC.exe'
