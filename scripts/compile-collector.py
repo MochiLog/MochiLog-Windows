@@ -47,7 +47,6 @@ UNUSED_TOP_LEVEL_MODULES = [
     "pcapng",
     "pyiosbackup",
     "av",
-    "symbolicator_server",
     "pymobiledevice3.services.dvt",
     "pymobiledevice3.services.web_protocol",
     "pymobiledevice3.remote.core_device",
