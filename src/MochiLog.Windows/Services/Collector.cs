@@ -58,6 +58,9 @@ public static partial class Collector
             CreateNoWindow = true,
             RedirectStandardOutput = true,
             RedirectStandardError = true,
+            // 日本語 Windows (CP932) 等で絵文字端末名や UTF-8 plist が文字化け・破損するのを防ぐ
+            StandardOutputEncoding = new UTF8Encoding(false),
+            StandardErrorEncoding = new UTF8Encoding(false),
         };
         var command = arguments.ToArray();
         var operation = string.Join(
@@ -116,9 +119,11 @@ public static partial class Collector
     )
     {
         var arguments = new List<string> { "battery-snapshot", "--udid", phone.Udid };
-        var address = DiagnosticRoutes.Candidates(phone).FirstOrDefault()?.Address;
-        if (!string.IsNullOrEmpty(address))
-            arguments.AddRange(["--host", address]);
+        // 手動IP指定時のみ --host で強制し、それ以外は USB / ネイティブ接続優先で --fallback-host を渡す
+        if (!string.IsNullOrWhiteSpace(phone.ManualAddress))
+            arguments.AddRange(["--host", phone.ManualAddress.Trim()]);
+        else if (DiagnosticRoutes.Candidates(phone).FirstOrDefault()?.Address is { Length: > 0 } fallback)
+            arguments.AddRange(["--fallback-host", fallback]);
         // RunAsync uses private redirected streams, never log storage.
         return LiveBatterySnapshot.Parse(
             await RunAsync(arguments, TimeSpan.FromSeconds(45), cancellation)
@@ -440,9 +445,11 @@ public static partial class Collector
     private static async Task<(string Root, string[] Connection)> RootListingAsync(
         string udid,
         CancellationToken cancellation,
-        Func<IEnumerable<string>, TimeSpan, CancellationToken, Task<string>>? runCommand = null
+        Func<IEnumerable<string>, TimeSpan, CancellationToken, Task<string>>? runCommand = null,
+        Guid? physicalDeviceId = null
     )
     {
+        var deviceLabel = physicalDeviceId?.ToString("D").ToUpperInvariant() ?? "unknown";
         var run = runCommand ?? RunAsync;
         var network = new[] { "--mobdev2", "--udid", udid };
         var native = new[] { "--native", "--udid", udid };
@@ -457,7 +464,7 @@ public static partial class Collector
             if (!string.IsNullOrWhiteSpace(listing))
             {
                 Trace?.Invoke(
-                    $"Diagnostic route selected; device={udid}, transport=Wi-Fi lockdown"
+                    $"Diagnostic route selected; device={deviceLabel}, transport=Wi-Fi lockdown"
                 );
                 return (listing, network);
             }
@@ -476,7 +483,7 @@ public static partial class Collector
             if (root.Contains("/Retired", StringComparison.Ordinal))
             {
                 Trace?.Invoke(
-                    $"Diagnostic route selected; device={udid}, transport=native OS tunnel"
+                    $"Diagnostic route selected; device={deviceLabel}, transport=native OS tunnel"
                 );
                 return (root, native);
             }
@@ -502,7 +509,7 @@ public static partial class Collector
             );
             if (root.Contains("/Retired", StringComparison.Ordinal))
             {
-                Trace?.Invoke($"Diagnostic route selected; device={udid}, transport=USB lockdown");
+                Trace?.Invoke($"Diagnostic route selected; device={deviceLabel}, transport=USB lockdown");
                 return (root, usb);
             }
         }
@@ -594,7 +601,7 @@ public static partial class Collector
             try
             {
                 Trace?.Invoke(
-                    $"Diagnostic route requested; device={phone.Udid}, transport=RemotePairing, address={candidate.Address}, addressSource={candidate.Source}"
+                    $"Diagnostic route requested; device={phone.PhysicalDeviceId.ToString("D").ToUpperInvariant()}, transport=RemotePairing, address={candidate.Address}, addressSource={candidate.Source}"
                 );
                 var text = await run(
                     [
@@ -623,7 +630,7 @@ public static partial class Collector
             {
                 routeFailure = error;
                 Trace?.Invoke(
-                    $"Diagnostic route rejected; device={phone.Udid}, addressSource={candidate.Source}; error={StableDiagnostic(error.Message)}"
+                    $"Diagnostic route rejected; device={phone.PhysicalDeviceId.ToString("D").ToUpperInvariant()}, addressSource={candidate.Source}; error={StableDiagnostic(error.Message)}"
                 );
             }
         }
@@ -651,12 +658,10 @@ public static partial class Collector
         foreach (var item in files)
         {
             var name = Path.GetFileName(item.Path);
-            var token = (item.Source is null ? "Host::" : $"Watch::{item.Source}::") + name;
-            var deliveredKey =
-                phone.PhysicalDeviceId.ToString("D").ToUpperInvariant() + "|" + token;
+            var deliveredKey = DownloadKey(phone, item.Path, item.Source);
             lock (state)
             {
-                if (state.Delivered.Contains(deliveredKey))
+                if (IsDelivered(state.Delivered, phone, name, item.Source))
                     continue;
                 if (
                     state.RecheckAfter.TryGetValue(deliveredKey, out var retryAt)
@@ -787,7 +792,16 @@ public static partial class Collector
                     .Range(0, pending.Count)
                     .Where(index => (pending[index].Source ?? "host") == source)
                     .ToArray();
-                await Pull([indices[0]]);
+                try
+                {
+                    await Pull([indices[0]]);
+                }
+                catch (Exception error) when (error is not OperationCanceledException)
+                {
+                    foreach (var idx in indices)
+                        batchFailures[idx] = error.Message;
+                    continue;
+                }
                 if (
                     batchFailures.TryGetValue(indices[0], out var reason)
                     && ReadPermissionDenied(reason)
@@ -799,7 +813,21 @@ public static partial class Collector
                     );
                 }
                 else if (indices.Length > 1)
-                    await Pull(indices.Skip(1).ToArray());
+                {
+                    // pull-batch の 1 回あたり上限（1,000 件）を超えないようチャンク分割し、他ソースを保護する
+                    foreach (var chunk in indices.Skip(1).Chunk(1000))
+                    {
+                        try
+                        {
+                            await Pull(chunk);
+                        }
+                        catch (Exception error) when (error is not OperationCanceledException)
+                        {
+                            foreach (var idx in chunk)
+                                batchFailures[idx] = error.Message;
+                        }
+                    }
+                }
             }
             var saved = 0;
             var skipped = 0;
@@ -912,7 +940,13 @@ public static partial class Collector
         }
         finally
         {
-            Directory.Delete(staging, true);
+            try
+            {
+                if (Directory.Exists(staging))
+                    Directory.Delete(staging, true);
+            }
+            catch (IOException) { }
+            catch (UnauthorizedAccessException) { }
         }
     }
 
@@ -925,7 +959,12 @@ public static partial class Collector
     )
     {
         var run = runCommand ?? RunAsync;
-        var (root, connection) = await RootListingAsync(phone.Udid, cancellation, run);
+        var (root, connection) = await RootListingAsync(
+            phone.Udid,
+            cancellation,
+            run,
+            phone.PhysicalDeviceId
+        );
         var sources = root.Split('\n', StringSplitOptions.RemoveEmptyEntries)
             .Select(line => line.Trim())
             .Where(line => ProxiedPath().IsMatch(line))
@@ -1000,8 +1039,9 @@ public static partial class Collector
         var due = new List<(string Path, string? Source)>();
         foreach (var item in files)
         {
+            var name = Path.GetFileName(item.Path);
             var key = DownloadKey(phone, item.Path, item.Source);
-            if (delivered.Contains(key))
+            if (IsDelivered(delivered, phone, name, item.Source))
                 continue;
             if (attempts.TryGetValue(key, out var after) && after > DateTimeOffset.UtcNow)
             {
@@ -1037,7 +1077,7 @@ public static partial class Collector
                 phone.PhysicalDeviceId.ToString("D").ToUpperInvariant() + "|" + token;
             lock (state)
             {
-                if (state.Delivered.Contains(deliveredKey))
+                if (IsDelivered(state.Delivered, phone, name, item.Source))
                     continue;
                 if (
                     state.RecheckAfter.TryGetValue(deliveredKey, out var retryAt)
@@ -1102,7 +1142,7 @@ public static partial class Collector
                         item.Source is null ? "" : item.Source
                     );
                     Directory.CreateDirectory(folder);
-                    File.Move(downloaded, System.IO.Path.Combine(folder, name));
+                    File.Move(downloaded, System.IO.Path.Combine(folder, name), overwrite: true);
                     lock (state)
                     {
                         if (
@@ -1136,8 +1176,13 @@ public static partial class Collector
             }
             finally
             {
-                if (Directory.Exists(staging))
-                    Directory.Delete(staging, true);
+                try
+                {
+                    if (Directory.Exists(staging))
+                        Directory.Delete(staging, true);
+                }
+                catch (IOException) { }
+                catch (UnauthorizedAccessException) { }
             }
         }
         progress?.Invoke(files.Count, files.Count);
@@ -1321,6 +1366,25 @@ public static partial class Collector
         + "|"
         + (source is null ? "Host::" : $"Watch::{source}::")
         + Path.GetFileName(path);
+
+    /// <summary>実キュー分類（Host/Watch および旧フラット配置）の差異を吸収して既配信済みかを照合する。</summary>
+    private static bool IsDelivered(
+        HashSet<string> delivered,
+        PairedPhone phone,
+        string name,
+        string? source
+    )
+    {
+        var prefix = phone.PhysicalDeviceId.ToString("D").ToUpperInvariant() + "|";
+        if (source is null)
+        {
+            return delivered.Contains(prefix + "Host::" + name)
+                || delivered.Contains(prefix + "Watch::" + name)
+                || delivered.Contains(prefix + name);
+        }
+        return delivered.Contains(prefix + $"Watch::{source}::" + name)
+            || delivered.Contains(prefix + $"Host::{source}::" + name);
+    }
 
     internal static List<(string Path, string? Source)> PrioritizedCandidates(
         IEnumerable<(string Path, string? Source)> files,

@@ -32,8 +32,16 @@ public sealed partial class SettingsPage : Page
         AutomaticUpdateToggle.IsOn = UpdatePreferences.Enabled;
         AutomaticUpdateToggle.Toggled += async (_, _) =>
         {
-            UpdatePreferences.Enabled = AutomaticUpdateToggle.IsOn;
-            await ((App)Application.Current).MainWindow!.ConfigureAutomaticUpdatesAsync();
+            try
+            {
+                UpdatePreferences.Enabled = AutomaticUpdateToggle.IsOn;
+                if (((App)Application.Current).MainWindow is { } window)
+                    await window.ConfigureAutomaticUpdatesAsync();
+            }
+            catch (Exception error)
+            {
+                await ShowErrorAsync(error.Message);
+            }
         };
         StartupToggle.Header = UiText.Get("win_startup");
         StartupToggle.IsOn = StartupRegistration.Enabled;
@@ -45,7 +53,17 @@ public sealed partial class SettingsPage : Page
         ReleaseUiToggle.Header = UiText.Get("ui_memory_title");
         ReleaseUiNote.Text = UiText.Get("ui_memory_note");
         ReleaseUiToggle.IsOn = UiMemoryPreferences.Enabled;
-        ReleaseUiToggle.Toggled += (_, _) => UiMemoryPreferences.Enabled = ReleaseUiToggle.IsOn;
+        ReleaseUiToggle.Toggled += async (_, _) =>
+        {
+            try
+            {
+                UiMemoryPreferences.Enabled = ReleaseUiToggle.IsOn;
+            }
+            catch (Exception error)
+            {
+                await ShowErrorAsync(error.Message);
+            }
+        };
         SupportTitle.Text = UiText.Get("win_support");
         SupportIntro.Text = UiText.Get("win_support_intro");
         SupportDevicePicker.Header = UiText.Get("win_support_device");
@@ -129,7 +147,8 @@ public sealed partial class SettingsPage : Page
         {
             var selected = SupportDevicePicker.SelectedIndex;
             var labels = _runtime
-                .State.Phones.Select(phone => $"{phone.Name} ({phone.Model})")
+                .GetPhonesSnapshot()
+                .Select(phone => $"{phone.Name} ({phone.Model})")
                 .ToArray();
             if (
                 SupportDevicePicker.ItemsSource is not string[] current
@@ -308,11 +327,13 @@ public sealed partial class SettingsPage : Page
             Render();
     }
 
-    private PairedPhone? SelectedPhone() =>
-        SupportDevicePicker.SelectedIndex is >= 0 and var index
-        && index < _runtime.State.Phones.Count
-            ? _runtime.State.Phones[index]
+    private PairedPhone? SelectedPhone()
+    {
+        var phones = _runtime.GetPhonesSnapshot();
+        return SupportDevicePicker.SelectedIndex is >= 0 and var index && index < phones.Length
+            ? phones[index]
             : null;
+    }
 
     private void SupportDeviceChanged(object sender, SelectionChangedEventArgs args) => Render();
 
@@ -343,32 +364,48 @@ public sealed partial class SettingsPage : Page
             return;
         if (RetentionPicker.SelectedItem is int days && _runtime is not null)
         {
-            await Task.Run(() => _runtime.DebugRetentionDays = days);
-            if (!_loaded)
-                return;
-            _logRequestKey = null;
-            Render();
+            try
+            {
+                await Task.Run(() => _runtime.DebugRetentionDays = days);
+                if (!_loaded)
+                    return;
+                _logRequestKey = null;
+                Render();
+            }
+            catch (Exception error)
+            {
+                if (_loaded)
+                    await ShowErrorAsync(error.Message);
+            }
         }
     }
 
     private async void DeleteDebugClicked(object sender, RoutedEventArgs args)
     {
-        var result = await DialogCoordinator.ShowAsync(
-            new ContentDialog
-            {
-                XamlRoot = XamlRoot,
-                Title = UiText.Get("mt_log_delete_confirm"),
-                PrimaryButtonText = UiText.Get("mt_log_delete"),
-                CloseButtonText = UiText.Get("win_close"),
-            }
-        );
-        if (result != ContentDialogResult.Primary)
-            return;
-        await Task.Run(() => _runtime.DeleteDebugLogs());
-        if (!_loaded)
-            return;
-        _logRequestKey = null;
-        Render();
+        try
+        {
+            var result = await DialogCoordinator.ShowAsync(
+                new ContentDialog
+                {
+                    XamlRoot = XamlRoot,
+                    Title = UiText.Get("mt_log_delete_confirm"),
+                    PrimaryButtonText = UiText.Get("mt_log_delete"),
+                    CloseButtonText = UiText.Get("win_close"),
+                }
+            );
+            if (result != ContentDialogResult.Primary)
+                return;
+            await Task.Run(() => _runtime.DeleteDebugLogs());
+            if (!_loaded)
+                return;
+            _logRequestKey = null;
+            Render();
+        }
+        catch (Exception error)
+        {
+            if (_loaded)
+                await ShowErrorAsync(error.Message);
+        }
     }
 
     private void CopyClicked(object sender, RoutedEventArgs args)
@@ -543,16 +580,43 @@ public sealed partial class SettingsPage : Page
             }
             catch
             {
-                var url =
-                    $"mailto:support@mochilog.ryuya-dev.net?subject={Uri.EscapeDataString(subject)}"
-                    + $"&body={Uri.EscapeDataString(body + "\r\n\r\n" + UiText.Get("win_mail_body") + "\r\n" + files)}";
-                Process.Start(new ProcessStartInfo(url) { UseShellExecute = true });
-                Process.Start(
-                    new ProcessStartInfo("explorer.exe", $"/select,\"{files}\"")
-                    {
-                        UseShellExecute = true,
-                    }
-                );
+                // mailto: の URL 長制限（約 2,000 文字）超過による ShellExecute 失敗を防ぐため安全長へ収め、
+                // さらに explorer.exe /select は mailto 起動結果と独立して必ず実行する
+                var fullBody = body + "\r\n\r\n" + UiText.Get("win_mail_body") + "\r\n" + files;
+                var prefix = $"mailto:support@mochilog.ryuya-dev.net?subject={Uri.EscapeDataString(subject)}&body=";
+                var encodedBody = Uri.EscapeDataString(fullBody);
+                const int maxMailtoLength = 1900;
+                if (prefix.Length + encodedBody.Length > maxMailtoLength)
+                {
+                    var trimmed = fullBody;
+                    while (trimmed.Length > 0 && prefix.Length + Uri.EscapeDataString(trimmed + "...").Length > maxMailtoLength)
+                        trimmed = trimmed[..Math.Max(0, trimmed.Length - Math.Max(16, trimmed.Length / 4))];
+                    encodedBody = Uri.EscapeDataString(trimmed.Length > 0 ? trimmed + "..." : files);
+                }
+                Exception? mailError = null;
+                try
+                {
+                    Process.Start(new ProcessStartInfo(prefix + encodedBody) { UseShellExecute = true });
+                }
+                catch (Exception error)
+                {
+                    mailError = error;
+                }
+                try
+                {
+                    Process.Start(
+                        new ProcessStartInfo("explorer.exe", $"/select,\"{files}\"")
+                        {
+                            UseShellExecute = true,
+                        }
+                    );
+                }
+                catch (Exception explorerError)
+                {
+                    mailError ??= explorerError;
+                }
+                if (mailError is not null)
+                    await ShowErrorAsync(mailError.Message);
             }
         }
         catch (Exception error)

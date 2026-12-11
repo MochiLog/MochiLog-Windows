@@ -54,13 +54,14 @@ public sealed partial class TransferServer : IDisposable
     private CancellationTokenSource? _lifetime;
     private ServiceDiscovery? _discovery;
     private string? _advertisedAddresses;
+    private bool _disposed;
     public int ListeningPort { get; private set; }
     public event Action<string>? StatusChanged;
     public event Action<PairedPhone>? PhoneConfirmed;
     public event Action<PairedPhone>? PhoneAddressChanged;
     public event Action<PairedPhone>? LegacyPhoneDetected;
     public event Action<PairedPhone>? SecurePhoneDetected;
-    public event Action? PairingRevoked;
+    public event Action<Guid>? PairingRevoked;
     public LiveBatteryCache LiveBattery { get; } = new();
     public event Action<PairedPhone, bool>? LiveBatteryRequested;
     public Func<PairedPhone, byte[]>? SupportReport { get; set; }
@@ -75,28 +76,33 @@ public sealed partial class TransferServer : IDisposable
 
     public void Revoke(PairedPhone phone)
     {
+        Guid revokedId;
         lock (_gate)
         {
-            var current = _state.Phones.FirstOrDefault(p =>
-                p.PhysicalDeviceId == phone.PhysicalDeviceId
-            );
-            if (current is null)
-                return;
-            _state.Phones.Remove(current);
-            _state.RevokedPhones.RemoveAll(p => p.PhysicalDeviceId == current.PhysicalDeviceId);
-            _state.RevokedPhones.Add(current);
-            try
+            lock (_state)
             {
-                StateStore.Save(_state);
+                var current = _state.Phones.FirstOrDefault(p =>
+                    p.PhysicalDeviceId == phone.PhysicalDeviceId
+                );
+                if (current is null)
+                    return;
+                revokedId = current.PhysicalDeviceId;
+                _state.Phones.Remove(current);
+                _state.RevokedPhones.RemoveAll(p => p.PhysicalDeviceId == current.PhysicalDeviceId);
+                _state.RevokedPhones.Add(current);
+                try
+                {
+                    StateStore.Save(_state);
+                }
+                catch
+                {
+                    _state.RevokedPhones.Remove(current);
+                    _state.Phones.Add(current);
+                    throw;
+                }
             }
-            catch
-            {
-                _state.RevokedPhones.Remove(current);
-                _state.Phones.Add(current);
-                throw;
-            }
-            PairingRevoked?.Invoke();
         }
+        PairingRevoked?.Invoke(revokedId);
     }
 
     public void Start()
@@ -133,16 +139,19 @@ public sealed partial class TransferServer : IDisposable
         }
         if (_listener is null)
             throw new IOException("No available port for encrypted transfer.", bindError);
-        if (_state.TransferPort != ListeningPort)
+        lock (_state)
         {
-            _state.TransferPort = ListeningPort;
-            try
+            if (_state.TransferPort != ListeningPort)
             {
-                StateStore.Save(_state);
-            }
-            catch (Exception error)
-            {
-                StatusChanged?.Invoke("Transfer port could not be saved: " + error.Message);
+                _state.TransferPort = ListeningPort;
+                try
+                {
+                    StateStore.Save(_state);
+                }
+                catch (Exception error)
+                {
+                    StatusChanged?.Invoke("Transfer port could not be saved: " + error.Message);
+                }
             }
         }
         _lifetime = new CancellationTokenSource();
@@ -163,13 +172,20 @@ public sealed partial class TransferServer : IDisposable
     {
         lock (_gate)
         {
+            if (_disposed)
+                return;
             var (addresses, tailnet) = DiscoverAddresses();
             var signature = string.Join(",", addresses) + "|" + tailnet;
             if (!force && _advertisedAddresses == signature)
                 return;
             try
             {
+                // 破棄と同時にキャッシュ署名を必ずクリアし、一時断後に同一 IP を再取得しても再広告できるようにする
                 _discovery?.Dispose();
+                _discovery = null;
+                _advertisedAddresses = null;
+                if (addresses.Length == 0 && tailnet is null)
+                    return;
                 _discovery = new ServiceDiscovery();
                 var profile = new ServiceProfile(
                     Upper(_state.HostId),
@@ -192,6 +208,9 @@ public sealed partial class TransferServer : IDisposable
             }
             catch (Exception error)
             {
+                _discovery?.Dispose();
+                _discovery = null;
+                _advertisedAddresses = null;
                 StatusChanged?.Invoke("Local discovery: " + error.Message);
             }
         }
@@ -224,7 +243,9 @@ public sealed partial class TransferServer : IDisposable
             ["ipv4"] = string.Join(",", addresses),
             ["port"] = ListeningPort.ToString(),
         };
-        var previouslyPaired = _state.Phones.FirstOrDefault(phone => phone.Udid == device.Udid);
+        PairedPhone? previouslyPaired;
+        lock (_state)
+            previouslyPaired = _state.Phones.FirstOrDefault(phone => phone.Udid == device.Udid);
         if (previouslyPaired is not null)
             fields["device"] = Upper(previouslyPaired.PhysicalDeviceId);
         if (tailnet is not null)
@@ -289,8 +310,18 @@ public sealed partial class TransferServer : IDisposable
     {
         try
         {
+            CancellationTokenSource timeout;
+            try
+            {
+                timeout = CancellationTokenSource.CreateLinkedTokenSource(lifetime);
+            }
+            catch (ObjectDisposedException)
+            {
+                client.Dispose();
+                return;
+            }
             using (client)
-            using (var timeout = CancellationTokenSource.CreateLinkedTokenSource(lifetime))
+            using (timeout)
             {
                 timeout.CancelAfter(TimeSpan.FromSeconds(25));
                 var phase = "request";
@@ -368,14 +399,14 @@ public sealed partial class TransferServer : IDisposable
                         var lastProgress = 0L;
                         try
                         {
-                            // Request deadline ends here; the body has its own rolling idle deadline.
+                            // Pull() が 25 秒を超えた場合でも既に期限切れの timeout.Token を渡さず、サーバー寿命 lifetime を渡す
                             timeout.CancelAfter(Timeout.InfiniteTimeSpan);
                             phase = "write";
                             await TransferWriteLoop.WriteAsync(
                                 stream,
                                 packet,
                                 TimeSpan.FromSeconds(25),
-                                timeout.Token,
+                                lifetime,
                                 count =>
                                 {
                                     sent = count;
@@ -540,6 +571,9 @@ public sealed partial class TransferServer : IDisposable
                 };
                 lock (_state)
                 {
+                    var previousPhones = _state.Phones.ToList();
+                    var previousRevoked = _state.RevokedPhones.ToList();
+                    var hadSecure = _state.SecureTransferPhones.Contains(phone.PhysicalDeviceId);
                     _state.Phones.RemoveAll(existing =>
                         existing.Udid == phone.Udid
                         || existing.PhysicalDeviceId == phone.PhysicalDeviceId
@@ -555,6 +589,13 @@ public sealed partial class TransferServer : IDisposable
                     }
                     catch
                     {
+                        // 永続化に失敗した場合はメモリ上の状態も元のスナップショットへロールバックする
+                        _state.Phones.Clear();
+                        _state.Phones.AddRange(previousPhones);
+                        _state.RevokedPhones.Clear();
+                        _state.RevokedPhones.AddRange(previousRevoked);
+                        if (hadSecure)
+                            _state.SecureTransferPhones.Add(phone.PhysicalDeviceId);
                         AuditPairing(session, "save-credentials-failed");
                         throw;
                     }
@@ -587,9 +628,15 @@ public sealed partial class TransferServer : IDisposable
             return null;
         lock (_gate)
         {
-            var phone = _state
-                .Phones.Concat(_state.RevokedPhones)
-                .FirstOrDefault(p => p.PhysicalDeviceId == physicalId);
+            PairedPhone? phone;
+            bool isActivePhone;
+            lock (_state)
+            {
+                phone = _state
+                    .Phones.Concat(_state.RevokedPhones)
+                    .FirstOrDefault(p => p.PhysicalDeviceId == physicalId);
+                isActivePhone = phone is not null && _state.Phones.Contains(phone);
+            }
             if (phone is null)
                 return null;
             var identity = $"{Upper(hostId)}|{Upper(physicalId)}|{Upper(nonce)}";
@@ -600,7 +647,7 @@ public sealed partial class TransferServer : IDisposable
                 )
             )
                 return null;
-            if (_state.Phones.Contains(phone))
+            if (isActivePhone)
                 Revoke(phone);
             return JsonSerializer.SerializeToUtf8Bytes(
                 new
@@ -631,9 +678,11 @@ public sealed partial class TransferServer : IDisposable
                 return null;
             lock (_gate)
             {
-                var device = _state
-                    .Phones.Concat(_state.RevokedPhones)
-                    .FirstOrDefault(p => p.PhysicalDeviceId == outerPhysical);
+                PairedPhone? device;
+                lock (_state)
+                    device = _state
+                        .Phones.Concat(_state.RevokedPhones)
+                        .FirstOrDefault(p => p.PhysicalDeviceId == outerPhysical);
                 if (device is null)
                     return null;
                 var plain = new byte[box.Length - 28];
@@ -697,16 +746,20 @@ public sealed partial class TransferServer : IDisposable
             return null;
         lock (_gate)
         {
-            var phone = _state
-                .Phones.Concat(_state.RevokedPhones)
-                .FirstOrDefault(p => p.PhysicalDeviceId == physicalId);
-            if (phone is null)
-                return null;
+            PairedPhone? phone;
             var now = DateTimeOffset.UtcNow;
-            if (_state.SecureTransferPhones.Contains(physicalId) && !secure)
-                return null;
-            if (_state.UsedRequestNonces.ContainsKey(nonce))
-                return null;
+            lock (_state)
+            {
+                phone = _state
+                    .Phones.Concat(_state.RevokedPhones)
+                    .FirstOrDefault(p => p.PhysicalDeviceId == physicalId);
+                if (phone is null)
+                    return null;
+                if (_state.SecureTransferPhones.Contains(physicalId) && !secure)
+                    return null;
+                if (_state.UsedRequestNonces.ContainsKey(nonce))
+                    return null;
+            }
             var ack = Get(request, "ack") ?? "";
             var message = $"v2|{Upper(hostId)}|{Upper(physicalId)}|{Upper(nonce)}|{ack}";
             var backgroundNotice =
@@ -728,27 +781,39 @@ public sealed partial class TransferServer : IDisposable
                 LegacyPhoneDetected?.Invoke(phone);
             else
                 SecurePhoneDetected?.Invoke(phone);
-            foreach (
-                var expired in _state
-                    .UsedRequestNonces.Where(n => now - n.Value > TimeSpan.FromMinutes(10))
-                    .Select(n => n.Key)
-                    .ToArray()
-            )
-                _state.UsedRequestNonces.Remove(expired);
-            _state.UsedRequestNonces[nonce] = now;
-            var newlyUpgraded = secure && _state.SecureTransferPhones.Add(physicalId);
-            try
+            bool isRevoked;
+            var routeChanged = false;
+            lock (_state)
             {
-                StateStore.Save(_state);
+                foreach (
+                    var expired in _state
+                        .UsedRequestNonces.Where(n => now - n.Value > TimeSpan.FromMinutes(10))
+                        .Select(n => n.Key)
+                        .ToArray()
+                )
+                    _state.UsedRequestNonces.Remove(expired);
+                _state.UsedRequestNonces[nonce] = now;
+                var newlyUpgraded = secure && _state.SecureTransferPhones.Add(physicalId);
+                try
+                {
+                    StateStore.Save(_state);
+                }
+                catch
+                {
+                    _state.UsedRequestNonces.Remove(nonce);
+                    if (newlyUpgraded)
+                        _state.SecureTransferPhones.Remove(physicalId);
+                    return null;
+                }
+                isRevoked = _state.RevokedPhones.Contains(phone);
+                if (!isRevoked && ValidPeerAddress(peer) && phone.LastKnownAddress != peer)
+                {
+                    phone.LastKnownAddress = peer;
+                    StateStore.Save(_state);
+                    routeChanged = true;
+                }
             }
-            catch
-            {
-                _state.UsedRequestNonces.Remove(nonce);
-                if (newlyUpgraded)
-                    _state.SecureTransferPhones.Remove(physicalId);
-                return null;
-            }
-            if (_state.RevokedPhones.Contains(phone))
+            if (isRevoked)
             {
                 if (backgroundNotice)
                     return null;
@@ -759,13 +824,6 @@ public sealed partial class TransferServer : IDisposable
                     nonce,
                     JsonSerializer.SerializeToUtf8Bytes(new { type = "unpair" })
                 );
-            }
-            var routeChanged = false;
-            if (ValidPeerAddress(peer) && phone.LastKnownAddress != peer)
-            {
-                phone.LastKnownAddress = peer;
-                StateStore.Save(_state);
-                routeChanged = true;
             }
             if (
                 secure
@@ -790,9 +848,17 @@ public sealed partial class TransferServer : IDisposable
                 && phone.ConfirmedAt is null
             )
             {
-                phone.ConfirmedAt = now;
-                StateStore.Save(_state);
+                lock (_state)
+                {
+                    phone.ConfirmedAt = now;
+                    StateStore.Save(_state);
+                }
                 PhoneConfirmed?.Invoke(phone);
+            }
+            PairedPhone[] SnapshotPhones()
+            {
+                lock (_state)
+                    return _state.Phones.ToArray();
             }
             using var preparationTrace = Get(request, "liveBatteryVersion") is null
                 ? new PreparationTrace(
@@ -842,7 +908,8 @@ public sealed partial class TransferServer : IDisposable
                     || Get(request, "offerToken") is not null
                 )
                     return null;
-                var pending = _cloudSharing.Next(physicalId, _state.Phones, now) is not null;
+                var phonesSnapshot = SnapshotPhones();
+                var pending = _cloudSharing.Next(physicalId, phonesSnapshot, now) is not null;
                 var control = new Dictionary<string, string>
                 {
                     ["type"] = "cloud-sharing-policy",
@@ -854,8 +921,8 @@ public sealed partial class TransferServer : IDisposable
                     && _cloudSharing.Scope(physicalId, now) is { } identityScope
                 )
                 {
-                    var models = _state
-                        .Phones.Where(p =>
+                    var models = phonesSnapshot
+                        .Where(p =>
                             _cloudSharing.Scope(p.PhysicalDeviceId, now) == identityScope
                         )
                         .Take(64)
@@ -873,8 +940,8 @@ public sealed partial class TransferServer : IDisposable
                 if (!secure || Get(request, "liveBatteryVersion") != "1" || ack.Length != 0)
                     return null;
                 var scope = _cloudSharing.Scope(physicalId, now);
-                var allowed = _state
-                    .Phones.Where(source =>
+                var allowed = SnapshotPhones()
+                    .Where(source =>
                         source.PhysicalDeviceId == physicalId
                         || (
                             Get(request, "liveBatterySharedVersion") == "1"
@@ -1007,8 +1074,11 @@ public sealed partial class TransferServer : IDisposable
                 )
             )
             {
-                phone.AutomaticPauseUntil = DateTimeOffset.FromUnixTimeSeconds(untilSeconds);
-                StateStore.Save(_state);
+                lock (_state)
+                {
+                    phone.AutomaticPauseUntil = DateTimeOffset.FromUnixTimeSeconds(untilSeconds);
+                    StateStore.Save(_state);
+                }
                 StatusChanged?.Invoke(
                     $"{phone.Name}: automatic collection stopped; "
                         + $"trigger=confirmed daily receipt; resume={phone.AutomaticPauseUntil.Value.ToLocalTime():O}"
@@ -1035,8 +1105,11 @@ public sealed partial class TransferServer : IDisposable
                 )
             )
             {
-                phone.AutomaticPauseUntil = null;
-                StateStore.Save(_state);
+                lock (_state)
+                {
+                    phone.AutomaticPauseUntil = null;
+                    StateStore.Save(_state);
+                }
                 StatusChanged?.Invoke(
                     $"{phone.Name}: automatic collection resumed; "
                         + $"trigger=authenticated mobile request at {DateTimeOffset.Now:O}"
@@ -1053,7 +1126,7 @@ public sealed partial class TransferServer : IDisposable
             }
             if (ack.StartsWith("Shared::", StringComparison.Ordinal))
             {
-                var file = _cloudSharing.Resolve(ack, physicalId, _state.Phones, now);
+                var file = _cloudSharing.Resolve(ack, physicalId, SnapshotPhones(), now);
                 if (file is not null)
                 {
                     _cloudSharing.Acknowledge(ack, file, physicalId);
@@ -1142,7 +1215,7 @@ public sealed partial class TransferServer : IDisposable
                 var offeredFile = sharedOffer
                     ? (
                         secure && Get(request, "logSourceIdentityVersion") == "1"
-                            ? _cloudSharing.Resolve(offeredToken, physicalId, _state.Phones, now)
+                            ? _cloudSharing.Resolve(offeredToken, physicalId, SnapshotPhones(), now)
                             : null
                     )
                     : Path.Combine(
@@ -1151,7 +1224,8 @@ public sealed partial class TransferServer : IDisposable
                     );
                 if (File.Exists(offeredFile) && new FileInfo(offeredFile).Length <= MaximumLogBytes)
                 {
-                    var forced = File.Exists(offeredFile + ".force-resend");
+                    // .force-resend マーカーは自端末キューのみに限定し、他端末向け Shared:: プリフライトへ波及させない
+                    var forced = !sharedOffer && File.Exists(offeredFile + ".force-resend");
                     if (decision == "have")
                     {
                         var actual = Sha256HexFile(offeredFile!);
@@ -1218,13 +1292,14 @@ public sealed partial class TransferServer : IDisposable
                 );
             var ownPending = PendingFiles();
             var own = ownPending.FirstOrDefault();
+            var phonesForSharing = SnapshotPhones();
             var shared =
                 own is null
                 && secure
                 && Get(request, "cloudSharingVersion") == "1"
                 && Get(request, "logSourceIdentityVersion") == "1"
                 && offerEnabled
-                    ? _cloudSharing.Next(physicalId, _state.Phones, now)
+                    ? _cloudSharing.Next(physicalId, phonesForSharing, now)
                     : null;
             var next = own ?? shared?.File;
             var token =
@@ -1248,7 +1323,7 @@ public sealed partial class TransferServer : IDisposable
             if (offerEnabled && next is not null)
             {
                 var digest = Sha256HexFile(next);
-                var forced = File.Exists(next + ".force-resend");
+                var forced = own is not null && File.Exists(next + ".force-resend");
                 var isAutoRepair = own is not null && File.Exists(next + ".auto-repair");
                 var remainingCount = own is not null ? ownPending.Count : 1;
                 StatusChanged?.Invoke(
@@ -1256,7 +1331,7 @@ public sealed partial class TransferServer : IDisposable
                 );
                 var sourceId = CloudLogSharing.Parse(token)?.Origin ?? physicalId;
                 var sourceModel =
-                    _state.Phones.FirstOrDefault(p => p.PhysicalDeviceId == sourceId)?.Model ?? "";
+                    phonesForSharing.FirstOrDefault(p => p.PhysicalDeviceId == sourceId)?.Model ?? "";
                 StatusChanged?.Invoke(
                     $"Import identity offer: source={sourceId:D}, recipient={physicalId:D}, model={sourceModel}"
                 );
@@ -1523,9 +1598,17 @@ public sealed partial class TransferServer : IDisposable
     public void Dispose()
     {
         NetworkChange.NetworkAddressChanged -= NetworkAddressChanged;
+        lock (_gate)
+        {
+            if (_disposed)
+                return;
+            _disposed = true;
+            _discovery?.Dispose();
+            _discovery = null;
+            _advertisedAddresses = null;
+        }
         _lifetime?.Cancel();
         _listener?.Stop();
-        _discovery?.Dispose();
         _lifetime?.Dispose();
     }
 }

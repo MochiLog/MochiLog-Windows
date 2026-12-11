@@ -163,9 +163,17 @@ public sealed partial class MainWindow : Window
         _visibilityGeneration++;
         EnsureShell();
         AppWindow.Show();
+        // 最小化状態からトレイクリック等で復帰した場合も通常ウィンドウ状態へ復元する
+        if (
+            AppWindow.Presenter is OverlappedPresenter presenter
+            && presenter.State == OverlappedPresenterState.Minimized
+        )
+        {
+            presenter.Restore();
+        }
         CompanionRuntime.Shared.WatchBattery(_shell?.ShowsLiveBattery == true);
         Activate();
-        if (_pendingUpdate is not null)
+        if (_pendingUpdate is not null && DialogRoot is not null)
             _ = PromptForUpdateAsync();
         _ = ConfigureAutomaticUpdatesAsync();
     }
@@ -266,6 +274,9 @@ public sealed partial class MainWindow : Window
                 _consentPromptOpen = false;
             }
         }
+        // トレイ常駐中に検出された未処理アップデートがあればシェルロード完了後に必ず通知する
+        if (_pendingUpdate is not null)
+            await PromptForUpdateAsync();
         await CheckForUpdatesAsync(false);
     }
 
@@ -306,7 +317,12 @@ public sealed partial class MainWindow : Window
 
     private async Task PromptForUpdateAsync()
     {
-        if (_pendingUpdate is not { } update || _updatePromptOpen || !AppWindow.IsVisible)
+        if (
+            _pendingUpdate is not { } update
+            || _updatePromptOpen
+            || !AppWindow.IsVisible
+            || DialogRoot is null
+        )
             return;
         _updatePromptOpen = true;
         try

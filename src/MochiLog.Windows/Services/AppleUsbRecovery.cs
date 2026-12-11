@@ -66,13 +66,20 @@ public static class AppleUsbRecovery
             throw new IOException(UiText.Get("win_usb_repair_failed"));
         for (var attempt = 0; attempt < 4; attempt++)
         {
-            var found = await Collector.RunAsync(
-                ["usbmux", "list", "--usb", "--simple"],
-                TimeSpan.FromSeconds(20),
-                cancellation
-            );
-            if (found.Trim().Length > 2)
-                return;
+            try
+            {
+                var found = await Collector.RunAsync(
+                    ["usbmux", "list", "--usb", "--simple"],
+                    TimeSpan.FromSeconds(20),
+                    cancellation
+                );
+                if (found.Trim().Length > 2)
+                    return;
+            }
+            catch (Exception error) when (attempt < 3 && (error is IOException or TimeoutException))
+            {
+                // USB 再起動直後は一時的にブリッジ接続が失敗し得るためリトライする
+            }
             await Task.Delay(TimeSpan.FromSeconds(2), cancellation);
         }
         throw new IOException(UiText.Get("win_usb_repair_failed"));

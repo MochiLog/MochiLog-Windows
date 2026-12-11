@@ -90,8 +90,9 @@ public sealed class CompanionRuntime : IDisposable
             if (LegacyPhoneIds.TryRemove(phone.PhysicalDeviceId, out _))
                 Changed?.Invoke();
         };
-        Server.PairingRevoked += () =>
+        Server.PairingRevoked += physicalDeviceId =>
         {
+            LegacyPhoneIds.TryRemove(physicalDeviceId, out _);
             Record("MochiLog app pairing removed for one device");
             Changed?.Invoke();
         };
@@ -337,13 +338,33 @@ public sealed class CompanionRuntime : IDisposable
         catch (OperationCanceledException) { }
     }
 
+    private ConnectedDevice? _recentUsbDevice;
+
+    /// <summary>スレッド安全にペアリング済み端末配列のスナップショットを取得する。</summary>
+    public PairedPhone[] GetPhonesSnapshot()
+    {
+        lock (State)
+            return State.Phones.ToArray();
+    }
+
     public async Task RefreshAsync()
     {
         try
         {
             Status = UiText.Get("win_searching");
             Changed?.Invoke();
-            Available = await Task.Run(() => Collector.BrowseAsync(State.Phones, _lifetime.Token));
+            var phonesSnapshot = GetPhonesSnapshot();
+            var found = await Task.Run(() => Collector.BrowseAsync(phonesSnapshot, _lifetime.Token));
+            // USB 信頼直後の端末が無線探索に現れる前に RefreshAsync() で消されないよう保持する
+            var recent = _recentUsbDevice;
+            if (recent is not null)
+            {
+                if (found.Any(item => item.Udid == recent.Udid))
+                    _recentUsbDevice = null;
+                else
+                    found = found.Append(recent).ToArray();
+            }
+            Available = found;
             Status =
                 Available.Count == 0
                     ? UiText.Get("win_none_found")
@@ -368,6 +389,7 @@ public sealed class CompanionRuntime : IDisposable
             var device = await Task.Run(() =>
                 Collector.PrepareUsbPairingAsync(selectedUdid, progress, _lifetime.Token)
             );
+            _recentUsbDevice = device;
             Available = Available.Where(item => item.Udid != device.Udid).Append(device).ToArray();
             Status = UiText.Format("win_usb_ready", device.Name);
             Record(Status);
@@ -393,9 +415,7 @@ public sealed class CompanionRuntime : IDisposable
     public PairingInvitation BeginPairing(ConnectedDevice device)
     {
         if (!Available.Any(item => item.Udid == device.Udid))
-            throw new InvalidOperationException(
-                "Set up USB trust or select a discovered device first."
-            );
+            throw new InvalidOperationException(UiText.Get("win_select_pair"));
         if (string.IsNullOrWhiteSpace(device.Model))
             throw new InvalidOperationException(UiText.Get("win_pair_trust_first"));
         var invitation = Server.BeginPairing(device);
@@ -780,9 +800,45 @@ public sealed class CompanionRuntime : IDisposable
                 DiagnosticLogArchive.RemoveDay(day, ArchiveRoot);
             _events.Clear();
             if (File.Exists(EventsFile))
-                File.Delete(EventsFile);
+            {
+                try
+                {
+                    File.Delete(EventsFile);
+                }
+                catch (IOException) { }
+                catch (UnauthorizedAccessException) { }
+            }
+            // iPhone 側から同期された日別デバッグログおよび直前クラッシュ記録もあわせて削除する
+            var phoneLogsDir = Path.Combine(StateStore.Root, "PhoneDebugLogs");
+            if (Directory.Exists(phoneLogsDir))
+            {
+                try
+                {
+                    Directory.Delete(phoneLogsDir, recursive: true);
+                }
+                catch (IOException) { }
+                catch (UnauthorizedAccessException) { }
+            }
+            var lastCrashFile = Path.Combine(StateStore.Root, "last-crash.json");
+            if (File.Exists(lastCrashFile))
+            {
+                try
+                {
+                    File.Delete(lastCrashFile);
+                }
+                catch (IOException) { }
+                catch (UnauthorizedAccessException) { }
+            }
             File.WriteAllText(MigrationFile, "1");
             _diagnosticSnapshots.Clear();
+        }
+        lock (State)
+        {
+            if (State.PhoneDiagnostics.Count > 0)
+            {
+                State.PhoneDiagnostics.Clear();
+                StateStore.Save(State);
+            }
         }
         Changed?.Invoke();
     }
@@ -836,6 +892,7 @@ public sealed class CompanionRuntime : IDisposable
             .ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
         foreach (var day in StoredDays().Where(day => string.CompareOrdinal(day, cutoff) < 0))
             DiagnosticLogArchive.RemoveDay(day, ArchiveRoot);
+        DebugArchiveSync.PruneAllRemote(DebugRetentionDays);
         _lastPrunedDate = today;
     }
 

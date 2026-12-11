@@ -119,14 +119,15 @@ public sealed partial class HomePage : Page
         ClearManualAddressButton.Content = UiText.Get("win_clear_ip");
         PairedList.SelectionChanged += (_, _) =>
         {
+            var phones = _runtime.GetPhonesSnapshot();
             if (
                 PairedList.SelectedIndex is >= 0 and var index
-                && index < _runtime.State.Phones.Count
+                && index < phones.Length
             )
-                ManualAddressBox.Text = _runtime.State.Phones[index].ManualAddress ?? "";
+                ManualAddressBox.Text = phones[index].ManualAddress ?? "";
             UnpairButton.IsEnabled =
                 PairedList.SelectedIndex >= 0
-                && PairedList.SelectedIndex < _runtime.State.Phones.Count;
+                && PairedList.SelectedIndex < phones.Length;
         };
         ActualThemeChanged += (_, _) =>
         {
@@ -242,9 +243,10 @@ public sealed partial class HomePage : Page
 
     private void Render()
     {
+        var phones = _runtime.GetPhonesSnapshot();
         LegacyMobileNotice.IsOpen = _runtime.LegacyPhoneIds.Count > 0;
         FirstConnectionCard.Visibility =
-            _runtime.State.Phones.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
+            phones.Length == 0 ? Visibility.Visible : Visibility.Collapsed;
         var usbDevices = _runtime.Available.Where(device => device.UsbConnected).ToArray();
         var introStatusKey =
             usbDevices.Any(device => !device.UsbTrusted) ? "win_intro_trust"
@@ -284,8 +286,8 @@ public sealed partial class HomePage : Page
                 DeviceList.SelectedIndex = selected;
         }
         var pairedSelected = PairedList.SelectedIndex;
-        var paired = _runtime
-            .State.Phones.Select(phone =>
+        var paired = phones
+            .Select(phone =>
                 $"{phone.Name} · {phone.Model} · "
                 + (
                     phone.ConfirmedAt is null
@@ -303,12 +305,12 @@ public sealed partial class HomePage : Page
             if (pairedSelected >= 0 && pairedSelected < paired.Length)
                 PairedList.SelectedIndex = pairedSelected;
         }
-        CollectButton.IsEnabled = _runtime.State.Phones.Count > 0;
+        CollectButton.IsEnabled = phones.Length > 0;
         PairButton.IsEnabled =
             _runtime.Available.Any(device => device.Udid == _selectedUdid)
             || _usbDevice is not null;
         UnpairButton.IsEnabled =
-            PairedList.SelectedIndex >= 0 && PairedList.SelectedIndex < _runtime.State.Phones.Count;
+            PairedList.SelectedIndex >= 0 && PairedList.SelectedIndex < phones.Length;
     }
 
     private async void RefreshClicked(object sender, RoutedEventArgs args) =>
@@ -320,9 +322,10 @@ public sealed partial class HomePage : Page
     private async void UnpairClicked(object sender, RoutedEventArgs args)
     {
         var index = PairedList.SelectedIndex;
-        if (index < 0 || index >= _runtime.State.Phones.Count)
+        var phones = _runtime.GetPhonesSnapshot();
+        if (index < 0 || index >= phones.Length)
             return;
-        var phone = _runtime.State.Phones[index];
+        var phone = phones[index];
         var answer = await DialogCoordinator.ShowAsync(
             new ContentDialog
             {
@@ -545,11 +548,12 @@ public sealed partial class HomePage : Page
     private void SaveManualAddressClicked(object sender, RoutedEventArgs args)
     {
         var index = PairedList.SelectedIndex;
-        if (index < 0 || index >= _runtime.State.Phones.Count)
+        var phones = _runtime.GetPhonesSnapshot();
+        if (index < 0 || index >= phones.Length)
             return;
         try
         {
-            _runtime.SetManualAddress(_runtime.State.Phones[index], ManualAddressBox.Text);
+            _runtime.SetManualAddress(phones[index], ManualAddressBox.Text);
         }
         catch (Exception error)
         {
@@ -560,9 +564,17 @@ public sealed partial class HomePage : Page
     private void ClearManualAddressClicked(object sender, RoutedEventArgs args)
     {
         var index = PairedList.SelectedIndex;
-        if (index < 0 || index >= _runtime.State.Phones.Count)
+        var phones = _runtime.GetPhonesSnapshot();
+        if (index < 0 || index >= phones.Length)
             return;
-        _runtime.SetManualAddress(_runtime.State.Phones[index], null);
-        ManualAddressBox.Text = "";
+        try
+        {
+            _runtime.SetManualAddress(phones[index], null);
+            ManualAddressBox.Text = "";
+        }
+        catch (Exception error)
+        {
+            _ = ShowMessageAsync(UiText.Get("win_manual_device_ip"), error.Message);
+        }
     }
 }

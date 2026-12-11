@@ -146,20 +146,26 @@ public static class BatteryLogStorage
                 throw new InvalidDataException("Invalid battery log queue path");
             var relative = System.IO.Path.GetRelativePath(queue, source);
             var parts = relative.Split(System.IO.Path.DirectorySeparatorChar);
+            // Host/<file>, Host/<source>/<file>, Watch/<file>, Watch/<source>/<file>, および旧フラット配置 <file> をすべて受け入れる
             if (
                 !(
-                    (parts.Length == 2 && parts[0] == "Host")
-                    || (parts.Length == 3 && parts[0] == "Watch")
+                    parts.Length == 1
+                    || (
+                        (parts.Length == 2 || parts.Length == 3)
+                        && parts[0] is ("Host" or "Watch")
+                    )
                 )
                 || !parts[^1].StartsWith("Analytics-", StringComparison.Ordinal)
                 || parts[^1].Length < 20
             )
                 throw new InvalidDataException("Invalid battery log queue path");
+            var kind = parts.Length == 1 ? "Host" : parts[0];
+            var sourceName = parts.Length == 3 ? parts[1] : null;
             RecordReceipt(
                 phone,
                 new VerifiedBatteryReceipt(
-                    parts[0],
-                    parts.Length == 3 ? parts[1] : null,
+                    kind,
+                    sourceName,
                     parts[^1].Substring("Analytics-".Length, 10)
                 )
             );
@@ -368,15 +374,21 @@ public static class BatteryLogStorage
             var parts = System
                 .IO.Path.GetRelativePath(root, info.FullName)
                 .Split(System.IO.Path.DirectorySeparatorChar);
-            if (parts.Length is not (2 or 3) || parts[0] is not ("Host" or "Watch"))
+            if (
+                !(
+                    parts.Length == 1
+                    || (parts.Length is (2 or 3) && parts[0] is ("Host" or "Watch"))
+                )
+            )
                 continue;
+            var kind = parts.Length == 1 ? "Host" : parts[0];
             rows.Add(
                 new StoredBatteryLog(
                     idPrefix + string.Join('/', parts),
                     info.FullName,
                     deviceId,
                     deviceName,
-                    parts[0],
+                    kind,
                     parts.Length == 3 ? parts[1] : null,
                     info.Length,
                     info.LastWriteTimeUtc,
@@ -395,6 +407,8 @@ public static class BatteryLogStorage
 
     public static void Export(IReadOnlyList<StoredBatteryLog> rows, string directory)
     {
+        // 再送待ちと保管済みが同時に選択された場合でも同一宛先への重複コピー衝突を防ぐ
+        var exportedDestinations = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         foreach (var row in rows)
         {
             var folder = System.IO.Path.Combine(
@@ -405,6 +419,8 @@ public static class BatteryLogStorage
             );
             Directory.CreateDirectory(folder);
             var destination = System.IO.Path.Combine(folder, row.Name);
+            if (!exportedDestinations.Add(destination))
+                continue;
             File.Copy(row.Path, destination, overwrite: false);
         }
     }

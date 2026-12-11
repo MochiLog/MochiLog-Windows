@@ -91,7 +91,16 @@ public static class DebugArchiveSync
             return "";
         try
         {
-            return File.ReadAllText(Path.Combine(RemoteRoot(deviceId), day + ".log"));
+            // 同期追記・削除処理と共有違反を起こさないよう FileShare.ReadWrite | FileShare.Delete を指定して開く
+            var path = Path.Combine(RemoteRoot(deviceId), day + ".log");
+            using var stream = new FileStream(
+                path,
+                FileMode.Open,
+                FileAccess.Read,
+                FileShare.ReadWrite | FileShare.Delete
+            );
+            using var reader = new StreamReader(stream, System.Text.Encoding.UTF8, detectEncodingFromByteOrderMarks: true);
+            return reader.ReadToEnd();
         }
         catch (IOException)
         {
@@ -114,7 +123,14 @@ public static class DebugArchiveSync
             .ToString("yyyy-MM-dd", CultureInfo.InvariantCulture);
         foreach (var folder in Directory.EnumerateDirectories(root))
         foreach (var old in Days(folder).Where(day => string.CompareOrdinal(day, cutoff) < 0))
-            File.Delete(Path.Combine(folder, old + ".log"));
+        {
+            try
+            {
+                File.Delete(Path.Combine(folder, old + ".log"));
+            }
+            catch (IOException) { }
+            catch (UnauthorizedAccessException) { }
+        }
     }
 
     public static Dictionary<string, int> LocalManifest()
@@ -222,32 +238,49 @@ public static class DebugArchiveSync
         var file = Path.Combine(LocalRoot, day + ".log");
         if (!File.Exists(file))
             return null;
-        using var stream = File.OpenRead(file);
-        if (offset >= stream.Length)
-            return null;
-        var end = stream.Length;
-        if (request.TryGetProperty("end", out var endElement))
+        try
         {
-            if (
-                endElement.ValueKind != JsonValueKind.Number
-                || !endElement.TryGetInt64(out var requestedEnd)
-                || requestedEnd <= offset
-                || requestedEnd > MaximumDayBytes
-            )
+            // ログ追記やユーザーによるデバッグログ削除と競合しないよう共有モードを指定する
+            using var stream = new FileStream(
+                file,
+                FileMode.Open,
+                FileAccess.Read,
+                FileShare.ReadWrite | FileShare.Delete
+            );
+            if (offset >= stream.Length)
                 return null;
-            end = Math.Min(end, requestedEnd);
+            var end = stream.Length;
+            if (request.TryGetProperty("end", out var endElement))
+            {
+                if (
+                    endElement.ValueKind != JsonValueKind.Number
+                    || !endElement.TryGetInt64(out var requestedEnd)
+                    || requestedEnd <= offset
+                    || requestedEnd > MaximumDayBytes
+                )
+                    return null;
+                end = Math.Min(end, requestedEnd);
+            }
+            stream.Seek(offset, SeekOrigin.Begin);
+            var data = new byte[Math.Min(maximum, (int)(end - offset))];
+            var count = stream.Read(data);
+            if (count == 0)
+                return null;
+            return new Dictionary<string, object>
+            {
+                ["day"] = compact,
+                ["offset"] = offset,
+                ["data"] = Convert.ToBase64String(data.AsSpan(0, count)),
+            };
         }
-        stream.Seek(offset, SeekOrigin.Begin);
-        var data = new byte[Math.Min(maximum, (int)(end - offset))];
-        var count = stream.Read(data);
-        if (count == 0)
-            return null;
-        return new Dictionary<string, object>
+        catch (IOException)
         {
-            ["day"] = compact,
-            ["offset"] = offset,
-            ["data"] = Convert.ToBase64String(data.AsSpan(0, count)),
-        };
+            return null;
+        }
+        catch (UnauthorizedAccessException)
+        {
+            return null;
+        }
     }
 
     public static void ReceivePhoneChunk(

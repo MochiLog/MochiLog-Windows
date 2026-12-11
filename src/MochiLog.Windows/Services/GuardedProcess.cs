@@ -68,10 +68,10 @@ public static class GuardedProcess
         using var process = Process.Start(start) ?? throw new IOException("Tool did not start.");
         using var limit = CancellationTokenSource.CreateLinkedTokenSource(cancellation);
         limit.CancelAfter(timeout);
-        OwnedJob? job = null;
         try
         {
-            job = OwnedJob.Attach(process);
+            // UAC 昇格（High IL）プロセスに対して Medium IL から Job Object を割り当てると
+            // Windows UIPI により常に ERROR_ACCESS_DENIED (5) となるため、Job は付与せず終了を待機する
             await process.WaitForExitAsync(limit.Token);
             return process.ExitCode;
         }
@@ -81,7 +81,6 @@ public static class GuardedProcess
         }
         finally
         {
-            job?.Dispose();
             Kill(process);
         }
     }
@@ -131,6 +130,16 @@ public static class GuardedProcess
         {
             if (!OperatingSystem.IsWindows())
                 return null;
+            // 起動直後に終了した短命プロセスではハンドル取得や割り当てが失敗し得るため安全に無視する
+            try
+            {
+                if (process.HasExited)
+                    return null;
+            }
+            catch (InvalidOperationException)
+            {
+                return null;
+            }
             var handle = CreateJobObject(IntPtr.Zero, null);
             if (handle.IsInvalid)
             {
@@ -143,17 +152,36 @@ public static class GuardedProcess
                 ProcessMemory = (UIntPtr)(1024UL * 1024 * 1024),
                 JobMemory = (UIntPtr)(2UL * 1024 * 1024 * 1024),
             };
+            IntPtr processHandle;
+            try
+            {
+                processHandle = process.Handle;
+            }
+            catch (InvalidOperationException)
+            {
+                handle.Dispose();
+                return null;
+            }
             if (
                 !SetInformationJobObject(
                     handle,
                     9,
                     ref info,
                     (uint)Marshal.SizeOf<ExtendedLimits>()
-                ) || !AssignProcessToJobObject(handle, process.Handle)
+                ) || !AssignProcessToJobObject(handle, processHandle)
             )
             {
                 var error = Marshal.GetLastWin32Error();
                 handle.Dispose();
+                try
+                {
+                    if (process.HasExited)
+                        return null;
+                }
+                catch (InvalidOperationException)
+                {
+                    return null;
+                }
                 throw new Win32Exception(error, "Could not supervise the tool process.");
             }
             return new(handle);

@@ -110,7 +110,31 @@ public static class UpdateService
         CancellationToken cancellation = default
     )
     {
-        var directory = Path.Combine(StateStore.Root, "Updates", update.Version.ToString());
+        var updatesRoot = Path.Combine(StateStore.Root, "Updates");
+        var versionFolderName = update.Version.ToString();
+        var directory = Path.Combine(updatesRoot, versionFolderName);
+        // 過去の更新インストーラーがディスクに残留蓄積しないよう他バージョンフォルダを削除する
+        if (Directory.Exists(updatesRoot))
+        {
+            foreach (var existing in Directory.EnumerateDirectories(updatesRoot))
+            {
+                if (
+                    !string.Equals(
+                        Path.GetFileName(existing),
+                        versionFolderName,
+                        StringComparison.OrdinalIgnoreCase
+                    )
+                )
+                {
+                    try
+                    {
+                        Directory.Delete(existing, recursive: true);
+                    }
+                    catch (IOException) { }
+                    catch (UnauthorizedAccessException) { }
+                }
+            }
+        }
         Directory.CreateDirectory(directory);
         var target = Path.Combine(directory, InstallerName);
         if (File.Exists(target) && Verify(target, update))
@@ -137,9 +161,24 @@ public static class UpdateService
                 );
                 var buffer = new byte[81920];
                 long total = 0;
-                int count;
-                while ((count = await input.ReadAsync(buffer, cancellation)) != 0)
+                while (true)
                 {
+                    // ストリーム読込の無通信ハングを防ぐためチャンク単位でタイムアウトを設ける
+                    using var readTimeout = CancellationTokenSource.CreateLinkedTokenSource(
+                        cancellation
+                    );
+                    readTimeout.CancelAfter(TimeSpan.FromSeconds(60));
+                    int count;
+                    try
+                    {
+                        count = await input.ReadAsync(buffer, readTimeout.Token);
+                    }
+                    catch (OperationCanceledException) when (!cancellation.IsCancellationRequested)
+                    {
+                        throw new TimeoutException("Update download stalled.");
+                    }
+                    if (count == 0)
+                        break;
                     total += count;
                     if (total > update.Size)
                         throw new InvalidDataException("Update size exceeds release metadata.");

@@ -193,7 +193,7 @@ public sealed partial class LiveBatteryPage : Page
 
     private void RenderLiveBattery()
     {
-        var phones = _runtime.State.Phones.ToArray();
+        var phones = _runtime.GetPhonesSnapshot();
         var busy = !_runtime.LiveBatteryBusy.IsEmpty;
         LiveBatteryReceive.IsEnabled = !busy && phones.Length > 0;
         LiveBatterySend.IsEnabled = LiveBatteryReceive.IsEnabled;

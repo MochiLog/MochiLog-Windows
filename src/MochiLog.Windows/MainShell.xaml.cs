@@ -11,6 +11,7 @@ namespace MochiLog_Windows;
 public sealed partial class MainShell : UserControl
 {
     private readonly MainWindow _owner;
+    private bool _syncingSelection;
     public TitleBar TitleBar => AppTitleBar;
     public bool ShowsLiveBattery => NavFrame.Content is LiveBatteryPage;
     public string PageKey { get; private set; } = "home";
@@ -78,8 +79,45 @@ public sealed partial class MainShell : UserControl
         Content = null;
     }
 
-    private void NavFrame_Navigated(object sender, NavigationEventArgs args) =>
+    private void NavFrame_Navigated(object sender, NavigationEventArgs args)
+    {
         AppTitleBar.IsBackButtonVisible = NavFrame.CanGoBack;
+        // タイトルバー「戻る」操作後も PageKey・記憶ページ・NavigationView 選択項目を一致させる
+        var page = PageKeyForType(args.SourcePageType);
+        PageKey = page;
+        _owner.RememberPage(page);
+        var selected =
+            page == "settings"
+                ? NavView.SettingsItem
+                : NavView
+                    .MenuItems.OfType<NavigationViewItem>()
+                    .FirstOrDefault(item => item.Tag as string == page);
+        if (selected is not null && !ReferenceEquals(NavView.SelectedItem, selected))
+        {
+            _syncingSelection = true;
+            try
+            {
+                NavView.SelectedItem = selected;
+            }
+            finally
+            {
+                _syncingSelection = false;
+            }
+        }
+    }
+
+    private static string PageKeyForType(Type? type)
+    {
+        if (type == typeof(SettingsPage))
+            return "settings";
+        if (type == typeof(LiveBatteryPage))
+            return "liveBattery";
+        if (type == typeof(BatteryLogsPage))
+            return "battery";
+        if (type == typeof(AboutPage))
+            return "about";
+        return "home";
+    }
 
     private void TitleBar_PaneToggleRequested(TitleBar sender, object args) =>
         NavView.IsPaneOpen = !NavView.IsPaneOpen;
@@ -95,6 +133,8 @@ public sealed partial class MainShell : UserControl
         NavigationViewSelectionChangedEventArgs args
     )
     {
+        if (_syncingSelection)
+            return;
         if (args.IsSettingsSelected)
             Navigate("settings");
         else if (args.SelectedItem is NavigationViewItem item)

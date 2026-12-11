@@ -26,7 +26,9 @@ public static class DialogCoordinator
             if (generation != _generation || dialog.XamlRoot?.IsHostVisible != true)
                 return null;
             _active = dialog;
-            return await dialog.ShowAsync();
+            var result = await dialog.ShowAsync();
+            // トレイ収納などで HideActive() により強制的に閉じられた場合は null として扱い、ユーザーの明示的な拒否と区別する
+            return generation == _generation ? result : null;
         }
         catch (COMException)
         {

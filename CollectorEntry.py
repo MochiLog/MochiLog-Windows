@@ -13,7 +13,20 @@ import traceback
 freeze_support()
 
 
+def _configure_utf8_streams() -> None:
+    """日本語 Windows (CP932) 等での文字化け・絵文字出力失敗を防ぐため標準入出力を UTF-8 に統一する。"""
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if callable(reconfigure):
+            try:
+                reconfigure(encoding="utf-8", errors="replace")
+            except Exception:
+                pass
+
+
 if __name__ == "__main__":
+    _configure_utf8_streams()
+    code = 0
     try:
         if len(sys.argv) > 1 and sys.argv[1] == "--mochilog-build-info":
             from CollectorBuildInfo import main as build_info_main
@@ -38,19 +51,20 @@ if __name__ == "__main__":
                     for key, value in pmd3_main.CLI_GROUPS.items()
                     if key in allowed_groups
                 }
-            pmd3_main.main()
+            # pymobiledevice3 11.x は異常終了時に SystemExit ではなく IntEnum/int の終了コードを返す
+            result = pmd3_main.main()
+            if isinstance(result, int) and not isinstance(result, bool):
+                code = int(result)
     except SystemExit as error:
         if error.code is None:
             code = 0
-        elif isinstance(error.code, int):
-            code = error.code
+        elif isinstance(error.code, int) and not isinstance(error.code, bool):
+            code = int(error.code)
         else:
             code = 1
     except BaseException:
         traceback.print_exc()
         code = 1
-    else:
-        code = 0
     # Native remotepairing can still call into ctypes on a GCD worker while
     # Python finalizes. Exit after flushing CLI output to avoid that race.
     sys.stdout.flush()

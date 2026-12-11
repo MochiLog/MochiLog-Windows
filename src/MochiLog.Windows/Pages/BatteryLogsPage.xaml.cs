@@ -152,7 +152,7 @@ public sealed partial class BatteryLogsPage : Page
     private async Task RefreshAsync(bool prune)
     {
         var generation = ++_loadGeneration;
-        var phones = _runtime.State.Phones.ToArray();
+        var phones = _runtime.GetPhonesSnapshot();
         LogsLoading.IsActive = true;
         LogsLoading.Visibility = Visibility.Visible;
         try
@@ -239,10 +239,11 @@ public sealed partial class BatteryLogsPage : Page
     private void SelectionChanged(object sender, SelectionChangedEventArgs args)
     {
         var selected = Selected();
+        var phones = _runtime.GetPhonesSnapshot();
         ExportButton.IsEnabled = selected.Length > 0;
         ResendButton.IsEnabled = selected.Any(row =>
             !row.Pending
-            && _runtime.State.Phones.Any(phone => phone.PhysicalDeviceId == row.DeviceId)
+            && phones.Any(phone => phone.PhysicalDeviceId == row.DeviceId)
         );
         DeleteButton.IsEnabled = selected.Any(row => !row.Pending);
     }
@@ -285,7 +286,7 @@ public sealed partial class BatteryLogsPage : Page
     private async void ResendClicked(object sender, RoutedEventArgs args)
     {
         var selected = Selected();
-        var phones = _runtime.State.Phones.ToArray();
+        var phones = _runtime.GetPhonesSnapshot();
         ResendButton.IsEnabled = false;
         try
         {

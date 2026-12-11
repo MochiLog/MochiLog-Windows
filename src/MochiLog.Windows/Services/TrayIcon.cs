@@ -21,6 +21,8 @@ public sealed class TrayIcon : IDisposable
     private readonly string _exitLabel;
     private readonly SubclassProc _procedure;
     private readonly uint _taskbarCreated = RegisterWindowMessage("TaskbarCreated");
+    private readonly CancellationTokenSource _retryLifetime = new();
+    private bool _added;
     private bool _disposed;
 
     public TrayIcon(
@@ -44,17 +46,10 @@ public sealed class TrayIcon : IDisposable
         _procedure = HandleMessage;
         if (!SetWindowSubclass(_window, _procedure, new UIntPtr(IconId), UIntPtr.Zero))
             throw new Win32Exception(Marshal.GetLastWin32Error());
-        try
-        {
-            Add();
-        }
-        catch
-        {
-            RemoveWindowSubclass(_window, _procedure, new UIntPtr(IconId));
-            if (_ownsIcon)
-                DestroyIcon(_icon);
-            throw;
-        }
+        // サインイン直後は Explorer シェル未準備で初回登録が失敗し得るため、
+        // サブクラス（TaskbarCreated 監視）を解除せず有界リトライで復旧を待つ
+        if (!TryAdd())
+            _ = RetryAddAsync(_retryLifetime.Token);
     }
 
     private NotifyIconData Data() =>
@@ -69,14 +64,35 @@ public sealed class TrayIcon : IDisposable
             Tip = "MochiLog Windows",
         };
 
-    private void Add()
+    private bool TryAdd()
     {
+        if (_disposed)
+            return false;
         var data = Data();
-        if (!Shell_NotifyIcon(0, ref data))
-            throw new Win32Exception(
-                Marshal.GetLastWin32Error(),
-                "Could not add the MochiLog notification-area icon."
-            );
+        if (Shell_NotifyIcon(0, ref data))
+        {
+            _added = true;
+            return true;
+        }
+        return false;
+    }
+
+    private async Task RetryAddAsync(CancellationToken cancellation)
+    {
+        for (var attempt = 0; attempt < 15 && !_added && !cancellation.IsCancellationRequested; attempt++)
+        {
+            try
+            {
+                await Task.Delay(TimeSpan.FromSeconds(2), cancellation);
+            }
+            catch (OperationCanceledException)
+            {
+                return;
+            }
+            if (_disposed || _added)
+                return;
+            TryAdd();
+        }
     }
 
     private IntPtr HandleMessage(
@@ -89,15 +105,7 @@ public sealed class TrayIcon : IDisposable
     )
     {
         if (message == _taskbarCreated)
-        {
-            try
-            {
-                Add();
-            }
-            catch
-            { /* A later shell restart can announce the icon again. */
-            }
-        }
+            TryAdd();
         if (message == CallbackMessage)
         {
             switch ((uint)lParam.ToInt64())
@@ -135,6 +143,8 @@ public sealed class TrayIcon : IDisposable
                 _window,
                 IntPtr.Zero
             );
+            // MSDN 仕様に従い WM_NULL を送信してポップアップメニューのタスク切替を正常完了させる
+            PostMessage(_window, 0, IntPtr.Zero, IntPtr.Zero);
             if (selected == 1)
                 _open();
             else if (selected == 2)
@@ -151,6 +161,8 @@ public sealed class TrayIcon : IDisposable
         if (_disposed)
             return;
         _disposed = true;
+        _retryLifetime.Cancel();
+        _retryLifetime.Dispose();
         var data = Data();
         Shell_NotifyIcon(2, ref data);
         RemoveWindowSubclass(_window, _procedure, new UIntPtr(IconId));
@@ -279,4 +291,13 @@ public sealed class TrayIcon : IDisposable
     [DllImport("user32.dll")]
     [return: MarshalAs(UnmanagedType.Bool)]
     private static extern bool SetForegroundWindow(IntPtr window);
+
+    [DllImport("user32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool PostMessage(
+        IntPtr window,
+        uint message,
+        IntPtr wParam,
+        IntPtr lParam
+    );
 }
