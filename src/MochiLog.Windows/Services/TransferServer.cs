@@ -8,6 +8,7 @@ using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
 using Makaretu.Dns;
+using Microsoft.Win32;
 using Org.BouncyCastle.Crypto.Parameters;
 using Org.BouncyCastle.Security;
 
@@ -49,6 +50,7 @@ public sealed partial class TransferServer : IDisposable
     private readonly int _preferredPort;
     private readonly SemaphoreSlim _activeClients = new(16, 16);
     private readonly Dictionary<Guid, DateTimeOffset> _lastIdleLogAt = [];
+    private readonly HashSet<string> _pendingArchive = [];
     private PairingSession? _session;
     private TcpListener? _listener;
     private CancellationTokenSource? _lifetime;
@@ -157,12 +159,20 @@ public sealed partial class TransferServer : IDisposable
         _lifetime = new CancellationTokenSource();
         _ = AcceptLoopAsync(_lifetime.Token);
         NetworkChange.NetworkAddressChanged += NetworkAddressChanged;
+        if (OperatingSystem.IsWindows())
+            SystemEvents.PowerModeChanged += PowerModeChanged;
         AdvertiseCurrentAddresses();
         StatusChanged?.Invoke($"Encrypted transfer server listening on port {ListeningPort}.");
     }
 
     private void NetworkAddressChanged(object? sender, EventArgs args) =>
         Task.Run(AdvertiseCurrentAddresses);
+
+    private void PowerModeChanged(object sender, PowerModeChangedEventArgs args)
+    {
+        if (args.Mode == PowerModes.Resume)
+            _ = Task.Run(() => AdvertiseCurrentAddresses(force: true));
+    }
 
     private void AdvertiseCurrentAddresses() => AdvertiseCurrentAddresses(force: false);
 
@@ -1038,13 +1048,50 @@ public sealed partial class TransferServer : IDisposable
                     return null;
                 }
             }
+            if (
+                TryHex(Get(request, "dailyResumeMAC"), out var resumeMac)
+                && CryptographicOperations.FixedTimeEquals(
+                    resumeMac,
+                    Hmac(
+                        phone.Secret,
+                        $"daily-resume|v1|{Upper(hostId)}|{Upper(physicalId)}|{Upper(nonce)}"
+                    )
+                )
+            )
+            {
+                lock (_state)
+                {
+                    phone.AutomaticPauseUntil = null;
+                    StateStore.Save(_state);
+                }
+                StatusChanged?.Invoke(
+                    $"{phone.Name}: automatic collection resumed; "
+                        + $"trigger=authenticated mobile request at {DateTimeOffset.Now:O}"
+                );
+                var control = JsonSerializer.SerializeToUtf8Bytes(
+                    new
+                    {
+                        type = "daily-resume-ack",
+                        cloudSharingVersion = "1",
+                        reimportRepairVersion = "1",
+                    }
+                );
+                return EncryptControl(phone.Secret, hostId, physicalId, nonce, control);
+            }
             if (secure && Get(request, "reimportRepairVersion") == "1")
             {
-                var repairQueued = BatteryLogStorage.RequeueArchiveForRepairIfNeeded(phone, "1");
-                if (repairQueued > 0)
-                    StatusChanged?.Invoke(
-                        $"{phone.Name}: queued {repairQueued} archived log(s) for automatic reimport repair"
-                    );
+                try
+                {
+                    var repairQueued = BatteryLogStorage.RequeueArchiveForRepairIfNeeded(phone, "1");
+                    if (repairQueued > 0)
+                        StatusChanged?.Invoke(
+                            $"{phone.Name}: queued {repairQueued} archived log(s) for automatic reimport repair"
+                        );
+                }
+                catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+                {
+                    StatusChanged?.Invoke("Archive repair deferred: " + error.Message);
+                }
             }
             var hasPendingBeforePause = Directory.Exists(QueuePath(phone))
                 && new[] { "Host", "Watch" }.Any(kind =>
@@ -1094,36 +1141,6 @@ public sealed partial class TransferServer : IDisposable
                 );
                 return EncryptControl(phone.Secret, hostId, physicalId, nonce, control);
             }
-            if (
-                TryHex(Get(request, "dailyResumeMAC"), out var resumeMac)
-                && CryptographicOperations.FixedTimeEquals(
-                    resumeMac,
-                    Hmac(
-                        phone.Secret,
-                        $"daily-resume|v1|{Upper(hostId)}|{Upper(physicalId)}|{Upper(nonce)}"
-                    )
-                )
-            )
-            {
-                lock (_state)
-                {
-                    phone.AutomaticPauseUntil = null;
-                    StateStore.Save(_state);
-                }
-                StatusChanged?.Invoke(
-                    $"{phone.Name}: automatic collection resumed; "
-                        + $"trigger=authenticated mobile request at {DateTimeOffset.Now:O}"
-                );
-                var control = JsonSerializer.SerializeToUtf8Bytes(
-                    new
-                    {
-                        type = "daily-resume-ack",
-                        cloudSharingVersion = "1",
-                        reimportRepairVersion = "1",
-                    }
-                );
-                return EncryptControl(phone.Secret, hostId, physicalId, nonce, control);
-            }
             if (ack.StartsWith("Shared::", StringComparison.Ordinal))
             {
                 var file = _cloudSharing.Resolve(ack, physicalId, SnapshotPhones(), now);
@@ -1143,12 +1160,7 @@ public sealed partial class TransferServer : IDisposable
                 );
                 if (File.Exists(file))
                 {
-                    lock (_state)
-                    {
-                        _state.Delivered.Add(Upper(phone.PhysicalDeviceId) + "|" + ack);
-                        StateStore.Save(_state);
-                    }
-                    BatteryLogStorage.ArchiveAcknowledged(file, phone);
+                    AcknowledgeOwnFile(file, phone, ack);
                 }
             }
             // Only completed, classified files are transferable. A batch
@@ -1222,27 +1234,39 @@ public sealed partial class TransferServer : IDisposable
                         queueRoot,
                         offeredToken.Replace("::", Path.DirectorySeparatorChar.ToString())
                     );
-                if (File.Exists(offeredFile) && new FileInfo(offeredFile).Length <= MaximumLogBytes)
+                byte[]? offeredBytes = null;
+                string? offeredHash = null;
+                if (offeredFile is not null)
                 {
-                    // .force-resend マーカーは自端末キューのみに限定し、他端末向け Shared:: プリフライトへ波及させない
+                    try
+                    {
+                        using var stream = OpenTransferLog(offeredFile);
+                        if (decision == "have")
+                            offeredHash = Convert.ToHexStringLower(SHA256.HashData(stream));
+                        else
+                        {
+                            offeredBytes = ReadTransferLog(stream);
+                            offeredHash = Convert.ToHexStringLower(SHA256.HashData(offeredBytes));
+                        }
+                    }
+                    catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+                    {
+                        StatusChanged?.Invoke("Preflight read deferred: " + error.Message);
+                    }
+                }
+                if (offeredHash is not null)
+                {
+                    // .force-resend controls only the source device's own queue.
                     var forced = !sharedOffer && File.Exists(offeredFile + ".force-resend");
                     if (decision == "have")
                     {
-                        var actual = Sha256HexFile(offeredFile!);
-                        if (actual == offeredDigest && !forced)
+                        if (offeredHash == offeredDigest && !forced)
                         {
                             if (sharedOffer)
                                 _cloudSharing.Acknowledge(offeredToken, offeredFile!, physicalId);
                             else
                             {
-                                lock (_state)
-                                {
-                                    _state.Delivered.Add(
-                                        Upper(phone.PhysicalDeviceId) + "|" + offeredToken
-                                    );
-                                    StateStore.Save(_state);
-                                }
-                                BatteryLogStorage.ArchiveAcknowledged(offeredFile!, phone);
+                                AcknowledgeOwnFile(offeredFile!, phone, offeredToken);
                             }
                             StatusChanged?.Invoke(
                                 $"{phone.Name}: preflight decision=have, action=skip {CloudLogSharing.DebugLabel(offeredToken)}; SHA-256 {offeredDigest[..12]}"
@@ -1250,14 +1274,13 @@ public sealed partial class TransferServer : IDisposable
                         }
                         else
                             StatusChanged?.Invoke(
-                                $"{phone.Name}: preflight decision={decision} not applied for {CloudLogSharing.DebugLabel(offeredToken)}; {(actual != offeredDigest ? "digest changed" : "manual resend overrides skip")}; offering current file"
+                                $"{phone.Name}: preflight decision={decision} not applied for {CloudLogSharing.DebugLabel(offeredToken)}; {(offeredHash != offeredDigest ? "digest changed" : "manual resend overrides skip")}; offering current file"
                             );
                     }
                     else
                     {
-                        var bytes = File.ReadAllBytes(offeredFile!);
-                        var actual = Convert.ToHexStringLower(SHA256.HashData(bytes));
-                        if (actual == offeredDigest)
+                        var bytes = offeredBytes!;
+                        if (offeredHash == offeredDigest)
                         {
                             StatusChanged?.Invoke(
                                 $"{phone.Name}: preflight decision=send, action=transfer {CloudLogSharing.DebugLabel(offeredToken)}; SHA-256 {offeredDigest[..12]}; bytes={bytes.Length}"
@@ -1291,7 +1314,41 @@ public sealed partial class TransferServer : IDisposable
                     $"{phone.Name}: preflight decision rejected for {CloudLogSharing.DebugLabel(rejectedToken)}; authentication or token invalid"
                 );
             var ownPending = PendingFiles();
-            var own = ownPending.FirstOrDefault();
+            string? own = null;
+            string? digest = null;
+            byte[]? ownContent = null;
+            long nextLength = 0;
+            foreach (var candidate in ownPending)
+            {
+                var candidateToken = QueueToken(queueRoot, candidate);
+                try
+                {
+                    if (!ValidToken(candidateToken))
+                        throw new IOException("Invalid queue token");
+                    var key = Upper(phone.PhysicalDeviceId) + "|" + candidateToken;
+                    bool delivered;
+                    lock (_state)
+                        delivered = _state.Delivered.Contains(key);
+                    if (_pendingArchive.Contains(key)
+                        || (delivered && !File.Exists(candidate + ".force-resend")))
+                    {
+                        AcknowledgeOwnFile(candidate, phone, candidateToken);
+                        continue;
+                    }
+                    using var stream = OpenTransferLog(candidate);
+                    nextLength = stream.Length;
+                    if (offerEnabled)
+                        digest = Convert.ToHexStringLower(SHA256.HashData(stream));
+                    else
+                        ownContent = ReadTransferLog(stream);
+                    own = candidate;
+                    break;
+                }
+                catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+                {
+                    StatusChanged?.Invoke($"Transfer skipped {Path.GetFileName(candidate)}: {error.Message}");
+                }
+            }
             var phonesForSharing = SnapshotPhones();
             var shared =
                 own is null
@@ -1302,27 +1359,24 @@ public sealed partial class TransferServer : IDisposable
                     ? _cloudSharing.Next(physicalId, phonesForSharing, now)
                     : null;
             var next = own ?? shared?.File;
-            var token =
-                shared?.Token
-                ?? (
-                    own is null
-                        ? ""
-                        : Path.GetRelativePath(QueuePath(phone), own)
-                            .Replace(Path.DirectorySeparatorChar.ToString(), "::")
-                );
-            long nextLength = 0;
-            if (next is not null)
+            var token = own is null ? shared?.Token ?? "" : QueueToken(queueRoot, own);
+            if (shared is not null)
             {
-                nextLength = new FileInfo(next).Length;
-                if (
-                    (!ValidToken(token) && CloudLogSharing.Parse(token) is null)
-                    || nextLength > MaximumLogBytes
-                )
-                    return null;
+                try
+                {
+                    using var stream = OpenTransferLog(shared.Value.File);
+                    nextLength = stream.Length;
+                    digest = Convert.ToHexStringLower(SHA256.HashData(stream));
+                }
+                catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+                {
+                    StatusChanged?.Invoke("Shared queue entry unavailable: " + error.Message);
+                    next = null;
+                    token = "";
+                }
             }
-            if (offerEnabled && next is not null)
+            if (offerEnabled && next is not null && digest is not null)
             {
-                var digest = Sha256HexFile(next);
                 var forced = own is not null && File.Exists(next + ".force-resend");
                 var isAutoRepair = own is not null && File.Exists(next + ".auto-repair");
                 var remainingCount = own is not null ? ownPending.Count : 1;
@@ -1361,7 +1415,7 @@ public sealed partial class TransferServer : IDisposable
                             recentEvents = new[] { "Windows alpha companion connected" },
                         }
                     )
-                : File.ReadAllBytes(next);
+                : ownContent!;
             if (next is null)
                 content = CloudCapability(content);
             var plain = new byte[2 + filename.Length + content.Length];
@@ -1422,11 +1476,7 @@ public sealed partial class TransferServer : IDisposable
     }
 
     /// <summary>ファイル全体を一括メモリ読込せずに SHA-256 小文字 16 進ダイジェストを計算する。</summary>
-    private static string Sha256HexFile(string path)
-    {
-        using var stream = File.OpenRead(path);
-        return Convert.ToHexStringLower(SHA256.HashData(stream));
-    }
+
 
     /// <summary>トークン長 0 の制御フレームを単一配列で組み立てて暗号化する。</summary>
     private static byte[] EncryptControl(
@@ -1470,6 +1520,60 @@ public sealed partial class TransferServer : IDisposable
 
     [GeneratedRegex("^ProxiedDevice-[a-fA-F0-9]+$")]
     private static partial Regex ProxiedDeviceRegex();
+
+    private static string QueueToken(string root, string path) =>
+        Path.GetRelativePath(root, path).Replace(Path.DirectorySeparatorChar.ToString(), "::");
+
+    private static FileStream OpenTransferLog(string path)
+    {
+        var file = File.Open(path, FileMode.Open, FileAccess.Read, FileShare.Read);
+        try
+        {
+            if (file.Length > MaximumLogBytes)
+                throw new IOException("Battery log exceeds the transfer size limit");
+            return file;
+        }
+        catch
+        {
+            file.Dispose();
+            throw;
+        }
+    }
+
+    private static byte[] ReadTransferLog(FileStream file)
+    {
+        var bytes = new byte[(int)file.Length];
+        file.ReadExactly(bytes);
+        return bytes;
+    }
+
+    private void AcknowledgeOwnFile(string file, PairedPhone phone, string token)
+    {
+        var key = Upper(phone.PhysicalDeviceId) + "|" + token;
+        try
+        {
+            lock (_state)
+            {
+                if (_state.Delivered.Add(key))
+                {
+                    try { StateStore.Save(_state); }
+                    catch
+                    {
+                        _state.Delivered.Remove(key);
+                        throw;
+                    }
+                }
+            }
+            BatteryLogStorage.ArchiveAcknowledged(file, phone,
+                message => StatusChanged?.Invoke(message));
+            _pendingArchive.Remove(key);
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+        {
+            _pendingArchive.Add(key);
+            StatusChanged?.Invoke("Delivered log archive deferred: " + error.Message);
+        }
+    }
 
     private static bool ValidToken(string token)
     {
@@ -1598,6 +1702,8 @@ public sealed partial class TransferServer : IDisposable
     public void Dispose()
     {
         NetworkChange.NetworkAddressChanged -= NetworkAddressChanged;
+        if (OperatingSystem.IsWindows())
+            SystemEvents.PowerModeChanged -= PowerModeChanged;
         lock (_gate)
         {
             if (_disposed)

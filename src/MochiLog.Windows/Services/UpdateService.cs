@@ -47,7 +47,7 @@ public static class UpdateService
         AvailableUpdate? newest = null;
         foreach (var release in document.RootElement.EnumerateArray())
         {
-            if (release.GetProperty("draft").GetBoolean())
+            if (release.GetProperty("draft").GetBoolean() || release.GetProperty("prerelease").GetBoolean())
                 continue;
             var tag = release.GetProperty("tag_name").GetString()?.TrimStart('v', 'V');
             if (!Version.TryParse(tag, out var version) || version <= InstalledVersion)
@@ -228,10 +228,11 @@ public static class UpdateService
         var escapedAppPath = appPath.Replace("'", "''", StringComparison.Ordinal);
         var script =
             $"$app = Get-Process -Id {Environment.ProcessId} -ErrorAction SilentlyContinue; "
-            + "if ($app) { $app.WaitForExit() }; "
+            + "if ($app -and -not $app.WaitForExit(30000)) { exit 1 }; "
             + $"$setup = Start-Process -FilePath '{escapedPath}' "
             + "-ArgumentList '/SILENT /NORESTART /CLOSEAPPLICATIONS /NORESTARTAPPLICATIONS' "
-            + "-Wait -PassThru; "
+            + "-PassThru -ErrorAction Stop; "
+            + "if (-not $setup -or -not $setup.WaitForExit(900000)) { exit 1 }; "
             + $"if ($setup.ExitCode -eq 0 -and (Test-Path -LiteralPath '{escapedAppPath}')) "
             + $"{{ Start-Process -FilePath '{escapedAppPath}' }}";
         var encoded = Convert.ToBase64String(Encoding.Unicode.GetBytes(script));

@@ -240,8 +240,7 @@ public sealed class CompanionRuntime : IDisposable
         {
             phones = State.Phones.ToArray();
         }
-        foreach (var phone in phones)
-            await RefreshBatteryAsync(phone, true);
+        await Task.WhenAll(phones.Select(phone => RefreshBatteryAsync(phone, true)));
     }
 
     public async Task SendBatteryNowAsync()
@@ -322,17 +321,11 @@ public sealed class CompanionRuntime : IDisposable
                 {
                     phones = State.Phones.ToArray();
                 }
-                foreach (var phone in phones)
-                {
-                    if (
-                        Volatile.Read(ref _batteryViewers) > 0
-                        || (
-                            _batteryInterest.TryGetValue(phone.PhysicalDeviceId, out var contact)
-                            && DateTimeOffset.UtcNow - contact < TimeSpan.FromSeconds(45)
-                        )
-                    )
-                        await RefreshBatteryAsync(phone);
-                }
+                var interested = phones.Where(phone =>
+                    Volatile.Read(ref _batteryViewers) > 0
+                    || (_batteryInterest.TryGetValue(phone.PhysicalDeviceId, out var contact)
+                        && DateTimeOffset.UtcNow - contact < TimeSpan.FromSeconds(45)));
+                await Task.WhenAll(interested.Select(phone => RefreshBatteryAsync(phone)));
             }
         }
         catch (OperationCanceledException) { }

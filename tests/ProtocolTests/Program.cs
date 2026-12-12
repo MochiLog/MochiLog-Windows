@@ -1248,6 +1248,13 @@ static class Program
         var name = "Analytics-2026-09-27-test.ips.ca.synced";
         var payload = Encoding.UTF8.GetBytes("diagnostic transport fixture");
         await File.WriteAllBytesAsync(Path.Combine(queue, name), payload);
+        var tooLarge = Path.Combine(queue, "Analytics-2026-09-01-oversized.ips.ca.synced");
+        using (var sparse = File.Create(tooLarge))
+            sparse.SetLength(64 * 1024 * 1024 + 1);
+        var badTokenFolder = Path.Combine(queue, "too", "deep");
+        Directory.CreateDirectory(badTokenFolder);
+        var badToken = Path.Combine(badTokenFolder, "Analytics-2026-09-02-invalid.ips.ca.synced");
+        await File.WriteAllBytesAsync(badToken, payload);
         var unfinished = Path.Combine(TransferServer.QueuePath(state.Phones[0]), ".staging-test");
         Directory.CreateDirectory(unfinished);
         await File.WriteAllBytesAsync(
@@ -1402,7 +1409,16 @@ static class Program
                 && storedDiagnostic.SequenceEqual(diagnostic),
             "Encrypted phone diagnostics were not authenticated and saved."
         );
+        File.Delete(tooLarge);
+        File.Delete(badToken);
         BatteryLogStorage.UpdateSettings(true, 500, 1);
+        using (var locked = File.Open(Path.Combine(queue, name), FileMode.Open, FileAccess.Read, FileShare.None))
+        {
+            var lockedAck = Guid.NewGuid();
+            var reply = Open(await Pull(lockedAck, first.Name), key, invitation.HostId, physical, lockedAck);
+            Check(reply.Name.Length == 0 && File.Exists(Path.Combine(queue, name)),
+                "A sharing violation failed ACK or reoffered the acknowledged log.");
+        }
         var ackNonce = Guid.NewGuid();
         var final = Open(
             await Pull(ackNonce, first.Name),

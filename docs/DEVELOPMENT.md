@@ -56,3 +56,7 @@ Full-field verification: six Python tests, core/full-detail compatibility, chang
 ## Pairing diagnostics and support exports (2026-11-13)
 
 See [the implementation and verification notes](PAIRING_DIAGNOSTICS_2026-11-13.md) for persistent handshake auditing, split-file support exports, compatibility and Windows verification.
+
+### 1.0.9 dependency check (2026-12-12)
+
+The official PyPI JSON endpoint for pymobiledevice3 reported 11.75.0, matching requirements-build.txt. No collector version or bridge change was needed. The native transfer regression tests passed locally on the target OS, including skipping oversized queue entries. The release workflow checks the bundled collector separately.

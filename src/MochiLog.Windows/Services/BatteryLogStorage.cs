@@ -129,7 +129,7 @@ public static class BatteryLogStorage
         }
     }
 
-    public static void ArchiveAcknowledged(string file, PairedPhone phone)
+    public static void ArchiveAcknowledged(string file, PairedPhone phone, Action<string>? audit = null)
     {
         lock (Gate)
         {
@@ -171,9 +171,9 @@ public static class BatteryLogStorage
             );
             if (!_settings.KeepAfterDelivery)
             {
-                File.Delete(file);
-                File.Delete(resendMarker);
-                File.Delete(autoRepairMarker);
+                RetrySharingViolation(() => File.Delete(file));
+                TryPruneFile(new FileInfo(resendMarker), audit);
+                TryPruneFile(new FileInfo(autoRepairMarker), audit);
                 return;
             }
             var destination = System.IO.Path.Combine(
@@ -183,15 +183,15 @@ public static class BatteryLogStorage
             );
             Directory.CreateDirectory(System.IO.Path.GetDirectoryName(destination)!);
             if (File.Exists(destination))
-                File.Delete(source);
+                RetrySharingViolation(() => File.Delete(source));
             else
             {
-                File.Move(source, destination);
+                RetrySharingViolation(() => File.Move(source, destination));
                 File.SetLastWriteTimeUtc(destination, DateTime.UtcNow);
             }
-            File.Delete(resendMarker);
-            File.Delete(autoRepairMarker);
-            PruneLocked();
+            TryPruneFile(new FileInfo(resendMarker), audit);
+            TryPruneFile(new FileInfo(autoRepairMarker), audit);
+            PruneLocked(audit);
         }
     }
 
@@ -531,7 +531,41 @@ public static class BatteryLogStorage
             PruneLocked();
     }
 
-    private static void PruneLocked()
+    private static void RetrySharingViolation(Action operation)
+    {
+        for (var attempt = 0; ; attempt++)
+        {
+            try
+            {
+                operation();
+                return;
+            }
+            catch (IOException error) when (attempt < 2 && (error.HResult & 0xffff) is 32 or 33)
+            {
+                Thread.Sleep(TimeSpan.FromMilliseconds(50 * (attempt + 1)));
+            }
+        }
+    }
+
+    private static bool TryPruneFile(FileInfo file, Action<string>? audit)
+    {
+        try
+        {
+            RetrySharingViolation(file.Delete);
+            return true;
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+        {
+            var message = $"Archive cleanup deferred for {file.Name}: {error.Message}";
+            if (audit is not null)
+                audit(message);
+            else
+                System.Diagnostics.Trace.TraceWarning(message);
+            return false;
+        }
+    }
+
+    private static void PruneLocked(Action<string>? audit = null)
     {
         var archiveDirectory = new DirectoryInfo(ArchiveRoot);
         if (!archiveDirectory.Exists)
@@ -547,7 +581,7 @@ public static class BatteryLogStorage
         )
         {
             if (file.LastWriteTimeUtc < cutoff)
-                file.Delete();
+                TryPruneFile(file, audit);
             else
             {
                 retained.Add(file);
@@ -561,8 +595,9 @@ public static class BatteryLogStorage
         {
             if (total <= limit)
                 break;
-            file.Delete();
-            total -= file.Length;
+            var length = file.Length;
+            if (TryPruneFile(file, audit))
+                total -= length;
         }
     }
 }

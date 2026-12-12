@@ -26,7 +26,7 @@ public partial class App : Application
         @"Local\MochiLog-Windows-Show-9F56A495-2D39-440B-A51B-DC9E26763C35"
     );
     private Window? _window;
-    private bool _ownsInstance;
+    private volatile bool _ownsInstance;
     public MainWindow? MainWindow => _window as MainWindow;
 
     /// <summary>
@@ -70,8 +70,8 @@ public partial class App : Application
             CompanionRuntime.Shared.Dispose();
             if (_ownsInstance)
             {
-                Instance.ReleaseMutex();
                 _ownsInstance = false;
+                Instance.ReleaseMutex();
             }
             ShowRequest.Set();
         };
@@ -98,7 +98,11 @@ public partial class App : Application
             {
                 ShowRequest.WaitOne();
                 if (_ownsInstance)
-                    _window.DispatcherQueue.TryEnqueue(() => MainWindow?.Restore());
+                    _window.DispatcherQueue.TryEnqueue(() =>
+                    {
+                        if (_ownsInstance)
+                            MainWindow?.Restore();
+                    });
             }
         });
     }
