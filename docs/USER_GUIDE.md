@@ -4,7 +4,7 @@
 
 ### できることと必要なもの
 
-MochiLog Windows は、iPhone・iPad の解析ログを PC に一時保管し、端末で MochiLog を開いたときに暗号化して渡します。iPhone に保存された Apple Watch のログも対象です。解析と記録はスマホ版が行います。PC 連携を設定しなくても、スマホ版の手動読み込みと記録は使えます。
+MochiLog Windows は、iPhone・iPad の解析ログを PC に保管し、端末で MochiLog を開いたときに暗号化して渡します。iPhone に保存された Apple Watch のログも対象です。解析と記録はスマホ版が行います。PC 連携を設定しなくても、スマホ版の手動読み込みと記録は使えます。
 
 Windows 11 と iOS/iPadOS 27 以降が必要です。初回の USB 信頼設定には **Apple Devices** または **Apple 公式サイト配布のクラシック版 iTunes（EXE）** のどちらか一方が必要です。[Apple Devices の案内](https://support.apple.com/guide/devices-windows/mchl5ded2763/windows)／[クラシック版 iTunes](https://www.apple.com/itunes/download/win64)。Microsoft Store 版 iTunes と iCloud for Windows は、この信頼設定の代わりになりません。MochiLog のインストーラーに Python・.NET を別途追加する必要はありません。
 
@@ -20,7 +20,9 @@ Windows 11 と iOS/iPadOS 27 以降が必要です。初回の USB 信頼設定�
 
 PC は端末のロック解除中に、ローカルの無線診断接続から新しいファイルを収集します。収集済みファイルは、スマホ版を開くまで転送待ちになります。必要な当日分が揃うと不要な自動再走査を休止しますが、手動操作と転送待受は続きます。複数の PC を同じ端末に連携しても、すでに受信したログは重複登録しないよう確認します。
 
-「電池ログ」画面では転送待ち・送信済みの生ログを確認、書き出し、再送できます。初期設定ではスマホ側の受信確認後に送信済みログを削除します。「送信後も保管」を選ぶと保存期間と容量上限を変更できます。未転送分は自動整理から保護されます。ログの中身を Windows アプリで解析することはありません。
+「電池ログ」画面で、送信後の保管と圧縮を切り替えられます。新規インストール時はどちらもオンで、保存期間と容量は無制限です。以前の保管設定は引き継ぎます。上限を設定すると、古い送信済みログから削除します。送信待ちのログは保護されます。
+
+「今すぐ圧縮を最適化」を押すと、既存のログも月ごとにまとめて圧縮します。一覧で日付を検索して、1件または複数のログを選び、再送や削除ができます。フォルダーへの書き出しと「ZIP で書き出す」では、元のファイル名と内容を復元します。
 
 設定では Windows へのサインイン時の起動やタスクトレイでの常駐を選べます。トレイ常駐中にウィンドウを閉じても収集・転送は続き、トレイの「終了」で停止します。
 
@@ -56,7 +58,11 @@ You need Windows 11 and iOS/iPadOS 27 or later. For initial USB trust, install *
 
 New analytics collection needs an unlocked device and a local wireless diagnostic connection. Files already collected wait on the PC until the mobile app opens. Automatic rescans pause when the required daily files are present; manual actions and the transfer listener remain available. Multiple paired computers check for already received files before sending them again.
 
-The **Battery Logs** page lists pending and delivered raw files and supports export and resend. Delivered files are deleted after the phone confirms receipt by default. Optional retention has configurable time and size limits; pending files are protected from automatic cleanup. Windows does not parse the logs. Settings can launch the app at sign-in and keep it in the system tray; use **Quit MochiLog** in the tray menu to stop it.
+Open **Battery Logs** to change retention and compression. New installations keep and compress delivered logs with no time or size limit. Upgrades preserve your existing retention settings. If you set a limit, the oldest delivered logs are removed first. Pending logs are protected.
+
+Choose **Optimize compression now** to group existing logs by month. Search for a date and select one or more delivered logs to resend or delete. Folder and ZIP exports restore the original filenames and contents.
+
+Settings can launch the app at sign-in and keep it in the system tray; use **Quit MochiLog** in the tray menu to stop it.
 
 Tailscale is optional. With both devices connected and mobile transfer enabled, you can receive files **already collected** by the PC while away. Cellular plus Tailscale cannot collect new system analytics from the device.
 

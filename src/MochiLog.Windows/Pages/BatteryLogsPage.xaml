@@ -34,30 +34,39 @@
                         TextWrapping="Wrap"
                         Foreground="{ThemeResource TextFillColorSecondaryBrush}"
                     />
-                    <StackPanel Orientation="Horizontal" Spacing="18">
-                        <NumberBox
+                    <ToggleSwitch x:Name="CompressionToggle" Toggled="SettingsChanged" />
+                    <Grid ColumnSpacing="18">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*" />
+                            <ColumnDefinition Width="*" />
+                        </Grid.ColumnDefinitions>
+                        <ComboBox
                             x:Name="LimitBox"
-                            Width="220"
-                            Minimum="100"
-                            Maximum="100000"
-                            SmallChange="100"
-                            SpinButtonPlacementMode="Inline"
-                            ValueChanged="NumberSettingsChanged"
+                            HorizontalAlignment="Stretch"
+                            SelectionChanged="PolicyChanged"
                         />
-                        <NumberBox
+                        <ComboBox
                             x:Name="MonthsBox"
-                            Width="210"
-                            Minimum="1"
-                            Maximum="60"
-                            SmallChange="1"
-                            SpinButtonPlacementMode="Inline"
-                            ValueChanged="NumberSettingsChanged"
+                            Grid.Column="1"
+                            HorizontalAlignment="Stretch"
+                            SelectionChanged="PolicyChanged"
                         />
-                    </StackPanel>
+                    </Grid>
                     <TextBlock
                         x:Name="UsageText"
+                        TextWrapping="Wrap"
                         Foreground="{ThemeResource TextFillColorSecondaryBrush}"
                     />
+                    <StackPanel Orientation="Horizontal" Spacing="10">
+                        <Button x:Name="OptimizeButton" Click="OptimizeClicked" />
+                        <ProgressRing
+                            x:Name="Optimizing"
+                            Width="20"
+                            Height="20"
+                            IsActive="False"
+                        />
+                    </StackPanel>
+                    <TextBlock x:Name="StorageNotice" TextWrapping="Wrap" Visibility="Collapsed" />
                 </StackPanel>
             </Border>
             <Border Style="{StaticResource CompanionCardStyle}">
@@ -155,6 +164,9 @@
                             Click="ExportClicked"
                             Style="{StaticResource AccentButtonStyle}"
                         />
+                        <Button x:Name="ZipButton" Click="ExportZipClicked" />
+                    </StackPanel>
+                    <StackPanel Orientation="Horizontal" Spacing="10">
                         <Button x:Name="ResendButton" Click="ResendClicked" />
                         <Button x:Name="DeleteButton" Click="DeleteClicked" />
                     </StackPanel>

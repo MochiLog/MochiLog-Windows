@@ -15,8 +15,13 @@ public static class SupportSettingsSnapshot
     public static byte[] Capture(int pairedDevices, int debugRetentionDays, int configuredPort)
     {
         var unavailable = new List<string>();
-        bool? Read(string name, Func<bool> read)
+        bool? Read(string name, Func<bool> read, bool windowsOnly = true)
         {
+            if (windowsOnly && !OperatingSystem.IsWindows())
+            {
+                unavailable.Add(name);
+                return null;
+            }
             try
             {
                 return read();
@@ -62,9 +67,11 @@ public static class SupportSettingsSnapshot
                         () => StartupRegistration.Enabled
                     ),
                     ["retainDeliveredLogs"] = storage.KeepAfterDelivery,
+                    ["batteryArchiveCompressionEnabled"] = storage.CompressionEnabled,
                     ["networkInterfaceAvailable"] = Read(
                         "networkInterfaceAvailable",
-                        NetworkInterface.GetIsNetworkAvailable
+                        NetworkInterface.GetIsNetworkAvailable,
+                        windowsOnly: false
                     ),
                 },
                 limits = new

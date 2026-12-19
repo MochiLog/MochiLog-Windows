@@ -381,6 +381,22 @@ static partial class Program
             "Traversal accepted"
         );
         Check(!IsOffer(await Pull(3, null)), "Recipient OFF received foreign log");
+        // 圧縮済みの提示とパック移行後の暗号化転送・ACKを同じトークンで検証する。
+        BatteryLogStorage.ArchiveAcknowledged(file, peers[1]);
+        var archivedOffer = JsonDocument.Parse((await Pull(3, scope)).Content).RootElement;
+        Check(
+            archivedOffer.GetProperty("sha256").GetString() == Hex(SHA256.HashData(bytes))
+                && archivedOffer.GetProperty("token").GetString() == token,
+            "圧縮後の提示が原本と異なります。"
+        );
+        BatteryLogStorage.CompactArchives();
+        var archivedBody = await Pull(3, scope, token: token, digest: digest, decision: "send");
+        Check(
+            archivedBody.Name == token && archivedBody.Content.SequenceEqual(bytes),
+            "圧縮後の共有ログが不正です。"
+        );
+        Check(!IsOffer(await Pull(3, scope, ack: token)), "共有 ACK 後に再提示されました。");
+        BatteryLogStorage.Delete(BatteryLogStorage.List(peers[1]));
         Directory.Delete(TransferServer.QueuePath(peers[1]), true);
     }
 
@@ -1003,6 +1019,7 @@ static partial class Program
             return;
         }
         SupportSettingsTests.Run();
+        CheckArchiveCompression();
         CheckCurrentDiagnostics();
         CheckDiagnosticRoutes();
         await CollectionRegressionTests.Run();
@@ -1144,12 +1161,17 @@ static partial class Program
                 && !audit.Contains(confirm["confirmationMAC"]),
             "Pairing audit leaked authentication material."
         );
-        var encryptedState = File.ReadAllBytes(Path.Combine(StateStore.Root, "state.bin"));
-        Check(
-            !Encoding.UTF8.GetString(encryptedState).Contains("PhysicalDeviceId")
-                && StateStore.Load().Phones[0].Secret.SequenceEqual(key),
-            "Pairing keys were not protected and recoverable through Windows DPAPI."
-        );
+        Check(StateStore.Load().Phones[0].Secret.SequenceEqual(key), "Pairing key was lost.");
+        if (OperatingSystem.IsWindows())
+        {
+            var encryptedState = File.ReadAllBytes(Path.Combine(StateStore.Root, "state.bin"));
+            Check(
+                !Encoding.UTF8.GetString(encryptedState).Contains("PhysicalDeviceId"),
+                "Pairing keys were not protected through Windows DPAPI."
+            );
+        }
+        else
+            Console.WriteLine("SKIP: Windows DPAPI on non-Windows host");
 
         var queue = Path.Combine(TransferServer.QueuePath(state.Phones[0]), "Host");
         Directory.CreateDirectory(queue);

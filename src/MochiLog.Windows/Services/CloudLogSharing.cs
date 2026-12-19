@@ -129,8 +129,8 @@ public sealed partial class CloudLogSharing
             p.Base.Replace("::", Path.DirectorySeparatorChar.ToString())
         );
         if (File.Exists(queued))
-            return queued;
-        return BatteryLogStorage.FindArchived(p.Origin, p.Base);
+            return new FileInfo(queued).Length <= 64 * 1024 * 1024 ? queued : null;
+        return BatteryLogStorage.MaterializeArchivedFile(p.Origin, p.Base);
     }
 
     private static string ReceiptKey(string token, string digest)
@@ -216,13 +216,16 @@ public sealed partial class CloudLogSharing
             if (
                 !ValidBase(b)
                 || !Eligible(scope, row.DeviceId, recipient, phones, now)
-                || row.Size > 64 * 1024 * 1024
+                || row.RawSize > 64 * 1024 * 1024
             )
                 continue;
             var token = $"Shared::{scope}::{row.DeviceId.ToString("D").ToUpperInvariant()}::{b}";
-            var digest = Digest(row.Path);
-            if (!receipts.ContainsKey(ReceiptKey(token, digest)))
-                return (token, row.Path);
+            var digest = row.RawDigest ?? Digest(row.Path);
+            if (receipts.ContainsKey(ReceiptKey(token, digest)))
+                continue;
+            var file = Resolve(token, recipient, phones, now);
+            if (file is not null && !receipts.ContainsKey(ReceiptKey(token, Digest(file))))
+                return (token, file);
         }
         return null;
     }

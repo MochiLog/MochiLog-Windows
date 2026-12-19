@@ -1,4 +1,5 @@
 using System.Globalization;
+using System.IO.Compression;
 using System.Text.Json;
 using System.Text.RegularExpressions;
 
@@ -16,15 +17,21 @@ public sealed record StoredBatteryLog(
     bool Pending
 )
 {
-    public string Name => System.IO.Path.GetFileName(Path);
+    public long RawSize { get; init; } = Size;
+    public bool IsCompressed { get; init; }
+    public string RelativePath { get; init; } = System.IO.Path.GetFileName(Path);
+    public string? PackFileName { get; init; }
+    internal string? RawDigest { get; init; }
+    public string Name => System.IO.Path.GetFileName(RelativePath);
     public string LogDay => Name.Length >= 20 ? Name.Substring(10, 10) : "";
 }
 
 public sealed class BatteryStorageSettings
 {
-    public bool KeepAfterDelivery { get; set; }
-    public int LimitMB { get; set; } = 500;
-    public int RetentionMonths { get; set; } = 1;
+    public bool KeepAfterDelivery { get; set; } = true;
+    public bool CompressionEnabled { get; set; } = true;
+    public int LimitMB { get; set; }
+    public int RetentionMonths { get; set; }
 }
 
 public static partial class BatteryLogStorage
@@ -88,31 +95,36 @@ public static partial class BatteryLogStorage
                 return new BatteryStorageSettings
                 {
                     KeepAfterDelivery = _settings.KeepAfterDelivery,
+                    CompressionEnabled = _settings.CompressionEnabled,
                     LimitMB = _settings.LimitMB,
                     RetentionMonths = _settings.RetentionMonths,
                 };
         }
     }
 
-    public static void UpdateSettings(bool keep, int limitMB, int retentionMonths)
+    public static void UpdateSettings(
+        bool keep,
+        int limitMB,
+        int retentionMonths,
+        bool? compressionEnabled = null
+    )
     {
         lock (Gate)
         {
-            _settings = new BatteryStorageSettings
+            var settings = new BatteryStorageSettings
             {
                 KeepAfterDelivery = keep,
-                LimitMB = Math.Clamp(limitMB, 100, 100_000),
-                RetentionMonths = Math.Clamp(retentionMonths, 1, 60),
+                CompressionEnabled = compressionEnabled ?? _settings.CompressionEnabled,
+                LimitMB = limitMB <= 0 ? 0 : Math.Clamp(limitMB, 100, 100_000),
+                RetentionMonths = retentionMonths <= 0 ? 0 : Math.Clamp(retentionMonths, 1, 60),
             };
-            Directory.CreateDirectory(StateStore.Root);
-            var temporary = SettingsFile + ".new";
-            File.WriteAllBytes(temporary, JsonSerializer.SerializeToUtf8Bytes(_settings));
-            File.Move(temporary, SettingsFile, true);
+            WriteAtomic(SettingsFile, output => JsonSerializer.Serialize(output, settings));
+            _settings = settings;
             PruneLocked();
         }
     }
 
-    private static BatteryStorageSettings LoadSettings()
+    internal static BatteryStorageSettings LoadSettings()
     {
         try
         {
@@ -130,7 +142,13 @@ public static partial class BatteryLogStorage
         }
     }
 
-    public static void ArchiveAcknowledged(string file, PairedPhone phone, Action<string>? audit = null)
+    private static bool _pruneScheduled;
+
+    public static void ArchiveAcknowledged(
+        string file,
+        PairedPhone phone,
+        Action<string>? audit = null
+    )
     {
         lock (Gate)
         {
@@ -145,21 +163,9 @@ public static partial class BatteryLogStorage
                 )
             )
                 throw new InvalidDataException("Invalid battery log queue path");
-            var relative = System.IO.Path.GetRelativePath(queue, source);
-            var parts = relative.Split(System.IO.Path.DirectorySeparatorChar);
-            // Host/<file>, Host/<source>/<file>, Watch/<file>, Watch/<source>/<file>, および旧フラット配置 <file> をすべて受け入れる
-            if (
-                !(
-                    parts.Length == 1
-                    || (
-                        (parts.Length == 2 || parts.Length == 3)
-                        && parts[0] is ("Host" or "Watch")
-                    )
-                )
-                || !parts[^1].StartsWith("Analytics-", StringComparison.Ordinal)
-                || parts[^1].Length < 20
-            )
-                throw new InvalidDataException("Invalid battery log queue path");
+            var relative = Path.GetRelativePath(queue, source)
+                .Replace(Path.DirectorySeparatorChar, '/');
+            var parts = LogParts(relative);
             var kind = parts.Length == 1 ? "Host" : parts[0];
             var sourceName = parts.Length == 3 ? parts[1] : null;
             RecordReceipt(
@@ -177,22 +183,66 @@ public static partial class BatteryLogStorage
                 TryPruneFile(new FileInfo(autoRepairMarker), audit);
                 return;
             }
-            var destination = System.IO.Path.Combine(
-                ArchiveRoot,
-                phone.PhysicalDeviceId.ToString("D").ToUpperInvariant(),
-                relative
-            );
-            Directory.CreateDirectory(System.IO.Path.GetDirectoryName(destination)!);
-            if (File.Exists(destination))
+            var root = DeviceRoot(phone.PhysicalDeviceId);
+            var destination = Path.Combine(root, relative);
+            var compressed = destination + BrotliSuffix;
+            // 再送の ACK では同じ原本を重複保管せず、既存の保存日時を維持する。
+            var archived = FindArchived(phone.PhysicalDeviceId, relative);
+            if (archived is not null)
+            {
+                var existing = archived.RawDigest ?? FileDigest(archived.Path);
+                if (existing != FileDigest(source))
+                    throw new IOException("Archived log content differs from the queue.");
                 RetrySharingViolation(() => File.Delete(source));
+            }
+            else if (_settings.CompressionEnabled)
+            {
+                WriteAtomic(
+                    compressed,
+                    output =>
+                    {
+                        using var input = File.OpenRead(source);
+                        using var encoder = new BrotliStream(
+                            output,
+                            CompressionLevel.SmallestSize,
+                            leaveOpen: true
+                        );
+                        input.CopyTo(encoder);
+                    }
+                );
+                RetrySharingViolation(() => File.Delete(source));
+            }
             else
             {
+                Directory.CreateDirectory(Path.GetDirectoryName(destination)!);
                 RetrySharingViolation(() => File.Move(source, destination));
                 File.SetLastWriteTimeUtc(destination, DateTime.UtcNow);
             }
             TryPruneFile(new FileInfo(resendMarker), audit);
             TryPruneFile(new FileInfo(autoRepairMarker), audit);
-            PruneLocked(audit);
+            // 月別パックの再圧縮が必要な剪定は転送応答から切り離す。
+            if ((_settings.LimitMB > 0 || _settings.RetentionMonths > 0) && !_pruneScheduled)
+            {
+                _pruneScheduled = true;
+                _ = Task.Run(() =>
+                {
+                    lock (Gate)
+                    {
+                        try
+                        {
+                            PruneLocked();
+                        }
+                        catch (Exception error)
+                        {
+                            System.Diagnostics.Trace.TraceWarning(error.Message);
+                        }
+                        finally
+                        {
+                            _pruneScheduled = false;
+                        }
+                    }
+                });
+            }
         }
     }
 
@@ -240,13 +290,7 @@ public static partial class BatteryLogStorage
         lock (Gate)
         {
             var rows = new List<StoredBatteryLog>();
-            Scan(
-                TransferServer.QueuePath(phone),
-                phone.PhysicalDeviceId,
-                phone.Name,
-                true,
-                rows
-            );
+            Scan(TransferServer.QueuePath(phone), phone.PhysicalDeviceId, phone.Name, true, rows);
             var deviceArchive = System.IO.Path.Combine(
                 ArchiveRoot,
                 phone.PhysicalDeviceId.ToString("D").ToUpperInvariant()
@@ -254,28 +298,6 @@ public static partial class BatteryLogStorage
             Scan(deviceArchive, phone.PhysicalDeviceId, phone.Name, false, rows);
             return rows.OrderByDescending(row => row.StoredAt).ToArray();
         }
-    }
-
-    /// <summary>端末 ID とベーストークンからアーカイブ済みファイルのパスを O(1) で直接解決する。</summary>
-    internal static string? FindArchived(Guid deviceId, string baseToken)
-    {
-        var deviceArchive = System.IO.Path.GetFullPath(
-            System.IO.Path.Combine(ArchiveRoot, deviceId.ToString("D").ToUpperInvariant())
-        );
-        var candidate = System.IO.Path.GetFullPath(
-            System.IO.Path.Combine(
-                deviceArchive,
-                baseToken.Replace("::", System.IO.Path.DirectorySeparatorChar.ToString())
-            )
-        );
-        if (
-            !candidate.StartsWith(
-                deviceArchive + System.IO.Path.DirectorySeparatorChar,
-                StringComparison.OrdinalIgnoreCase
-            )
-        )
-            return null;
-        return File.Exists(candidate) ? candidate : null;
     }
 
     public static bool HasRequiredDailyLogs(PairedPhone phone, string day)
@@ -358,72 +380,137 @@ public static partial class BatteryLogStorage
         List<StoredBatteryLog> rows
     )
     {
-        var directory = new DirectoryInfo(root);
-        if (!directory.Exists)
+        if (!Directory.Exists(root))
             return;
-        var idPrefix =
-            (pending ? "pending/" : "archive/")
-            + deviceId.ToString("D").ToUpperInvariant()
-            + "/";
-        foreach (
-            var info in directory.EnumerateFiles(
-                "Analytics-*.ips.ca.synced",
-                SearchOption.AllDirectories
-            )
-        )
-        {
-            var parts = System
-                .IO.Path.GetRelativePath(root, info.FullName)
-                .Split(System.IO.Path.DirectorySeparatorChar);
-            if (
-                !(
-                    parts.Length == 1
-                    || (parts.Length is (2 or 3) && parts[0] is ("Host" or "Watch"))
-                )
-            )
-                continue;
-            var kind = parts.Length == 1 ? "Host" : parts[0];
-            rows.Add(
-                new StoredBatteryLog(
-                    idPrefix + string.Join('/', parts),
-                    info.FullName,
-                    deviceId,
-                    deviceName,
-                    kind,
-                    parts.Length == 3 ? parts[1] : null,
-                    info.Length,
-                    info.LastWriteTimeUtc,
-                    pending
-                )
-            );
-        }
+        if (pending)
+            rows.AddRange(LooseRows(root, deviceId, deviceName, true));
+        else
+            rows.AddRange(ArchiveRows(root, deviceId, deviceName));
     }
+
+    private static IEnumerable<StoredBatteryLog> ArchiveRows(
+        string root,
+        Guid deviceId,
+        string name
+    ) =>
+        PackedRows(root, deviceId, name)
+            .Concat(LooseRows(root, deviceId, name, false))
+            .DistinctBy(row => row.RelativePath, StringComparer.OrdinalIgnoreCase);
 
     public static void Delete(IReadOnlyList<StoredBatteryLog> rows)
     {
         lock (Gate)
-            foreach (var row in rows.Where(row => !row.Pending))
-                File.Delete(row.Path);
+        {
+            foreach (var device in rows.Where(row => !row.Pending).GroupBy(row => row.DeviceId))
+            {
+                var paths = device
+                    .Select(row => row.RelativePath)
+                    .ToHashSet(StringComparer.OrdinalIgnoreCase);
+                var root = DeviceRoot(device.Key);
+                var packed = PackedRows(root, device.Key, "").GroupBy(row => row.Path).ToArray();
+                foreach (var relative in paths)
+                {
+                    LogParts(relative);
+                    var path = Path.GetFullPath(Path.Combine(root, relative));
+                    if (File.Exists(path))
+                        RetrySharingViolation(() => File.Delete(path));
+                    if (File.Exists(path + BrotliSuffix))
+                        RetrySharingViolation(() => File.Delete(path + BrotliSuffix));
+                    SingleMetadata.Remove(path + BrotliSuffix);
+                    TryPruneFile(new FileInfo(CachePath(device.Key, relative)), null);
+                }
+                foreach (
+                    var group in packed.Where(group =>
+                        group.Any(row => paths.Contains(row.RelativePath))
+                    )
+                )
+                {
+                    var keep = group.Where(row => !paths.Contains(row.RelativePath)).ToArray();
+                    if (keep.Length == 0)
+                    {
+                        var index = LoadIndex(root);
+                        RetrySharingViolation(() => File.Delete(group.Key));
+                        index.Remove(Path.GetFileName(group.Key));
+                        SaveIndex(root, index);
+                    }
+                    else
+                        RewritePack(root, group.Key, keep);
+                }
+            }
+        }
     }
 
-    public static void Export(IReadOnlyList<StoredBatteryLog> rows, string directory)
+    private static string ExportPath(StoredBatteryLog row) =>
+        string.Join(
+            "/",
+            new[] { DeviceKey(row.DeviceId), row.Kind, row.Source, row.Name }.Where(part =>
+                !string.IsNullOrEmpty(part)
+            )
+        );
+
+    private static void ExportRows(
+        IReadOnlyList<StoredBatteryLog> rows,
+        Action<string, byte[]> write
+    )
     {
-        // 再送待ちと保管済みが同時に選択された場合でも同一宛先への重複コピー衝突を防ぐ
-        var exportedDestinations = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        foreach (var row in rows)
+        lock (Gate)
         {
-            var folder = System.IO.Path.Combine(
-                directory,
-                row.DeviceId.ToString("D").ToUpperInvariant(),
-                row.Kind,
-                row.Source ?? ""
+            var unique = rows.DistinctBy(ExportPath, StringComparer.OrdinalIgnoreCase);
+            VisitRows(
+                ResolveRows(unique),
+                (row, bytes) =>
+                {
+                    var path = ExportPath(row);
+                    LogParts(path[(path.IndexOf('/') + 1)..]);
+                    write(path, bytes);
+                }
             );
-            Directory.CreateDirectory(folder);
-            var destination = System.IO.Path.Combine(folder, row.Name);
-            if (!exportedDestinations.Add(destination))
-                continue;
-            File.Copy(row.Path, destination, overwrite: false);
         }
+    }
+
+    public static void Export(IReadOnlyList<StoredBatteryLog> rows, string directory) =>
+        ExportRows(
+            rows,
+            (relative, bytes) =>
+                WriteAtomic(
+                    Path.Combine(directory, relative),
+                    output => output.Write(bytes),
+                    overwrite: false
+                )
+        );
+
+    public static void ExportToZip(IReadOnlyList<StoredBatteryLog> rows, string zipPath) =>
+        WriteAtomic(
+            zipPath,
+            output =>
+            {
+                using var zip = new ZipArchive(output, ZipArchiveMode.Create, leaveOpen: true);
+                ExportRows(
+                    rows,
+                    (relative, bytes) =>
+                    {
+                        using var entry = zip.CreateEntry(relative, CompressionLevel.Optimal)
+                            .Open();
+                        entry.Write(bytes);
+                    }
+                );
+            }
+        );
+
+    private static string QueueDestination(string root, StoredBatteryLog row) =>
+        row.RelativePath.Contains('/')
+            ? Path.Combine(root, row.RelativePath)
+            : Path.Combine(root, "Host", row.Name);
+
+    private static void QueueLog(string path, byte[] bytes, bool repair)
+    {
+        // 転送側が完成したファイルを検出する前に、再送種別を確定する。
+        Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+        File.WriteAllBytes(path + ".force-resend", []);
+        if (repair)
+            File.WriteAllBytes(path + ".auto-repair", []);
+        if (!File.Exists(path))
+            WriteAtomic(path, output => output.Write(bytes), overwrite: false);
     }
 
     public static int Requeue(
@@ -434,31 +521,23 @@ public static partial class BatteryLogStorage
         lock (Gate)
         {
             var copied = 0;
-            foreach (var row in rows.Where(row => !row.Pending))
+            foreach (var group in rows.Where(row => !row.Pending).GroupBy(row => row.DeviceId))
             {
-                var phone = phones.FirstOrDefault(phone => phone.PhysicalDeviceId == row.DeviceId);
+                var phone = phones.FirstOrDefault(phone => phone.PhysicalDeviceId == group.Key);
                 if (phone is null)
                     continue;
-                var archived = System.IO.Path.Combine(
-                    ArchiveRoot,
-                    row.DeviceId.ToString("D").ToUpperInvariant()
+                var queue = TransferServer.QueuePath(phone);
+                VisitRows(
+                    ResolveRows(group.DistinctBy(row => row.Id)),
+                    (row, bytes) =>
+                    {
+                        var destination = QueueDestination(queue, row);
+                        if (File.Exists(destination))
+                            return;
+                        QueueLog(destination, bytes, false);
+                        copied++;
+                    }
                 );
-                var relative = System.IO.Path.GetRelativePath(archived, row.Path);
-                var destination = System.IO.Path.Combine(TransferServer.QueuePath(phone), relative);
-                if (File.Exists(destination))
-                    continue;
-                Directory.CreateDirectory(System.IO.Path.GetDirectoryName(destination)!);
-                try
-                {
-                    File.Copy(row.Path, destination);
-                    File.WriteAllBytes(destination + ".force-resend", []);
-                }
-                catch
-                {
-                    File.Delete(destination);
-                    throw;
-                }
-                copied++;
             }
             return copied;
         }
@@ -472,32 +551,34 @@ public static partial class BatteryLogStorage
         RequeueArchiveForRepairIfNeeded(phone, version, dualCellOnly: false);
 
     /// <summary>片方のセルだけを保存した過去の記録を修復するため、マルチセル端末だけを再送対象にします。</summary>
-    public static int RequeueArchiveForDualCellRepairIfNeeded(PairedPhone phone, string version = "2") =>
-        RequeueArchiveForRepairIfNeeded(phone, version, dualCellOnly: true);
+    public static int RequeueArchiveForDualCellRepairIfNeeded(
+        PairedPhone phone,
+        string version = "2"
+    ) => RequeueArchiveForRepairIfNeeded(phone, version, dualCellOnly: true);
 
     // 10 などをセル1と誤認しないよう、値の直後が区切り文字か行末の場合だけ一致させる。
-    [GeneratedRegex("\"BatteryPackID\": ?1(?:[,}\\] \\t]|$)")]
+    [GeneratedRegex(@"""BatteryPackID""\s*:\s*1\s*(?:[,}\]]|$)")]
     private static partial Regex SecondBatteryPackRegex();
 
-    private static bool HasSecondBatteryPack(string archivedRoot)
+    private static bool HasSecondBatteryPack(IEnumerable<StoredBatteryLog> archive)
     {
-        var recentLogs = new DirectoryInfo(archivedRoot)
-            .EnumerateFiles("Analytics-*.ips.ca.synced", SearchOption.AllDirectories)
-            .OrderByDescending(file => file.LastWriteTimeUtc)
-            .ThenByDescending(file => file.Name, StringComparer.Ordinal)
-            .Take(3);
-        foreach (var file in recentLogs)
+        foreach (
+            var row in archive
+                .OrderByDescending(row => row.StoredAt)
+                .ThenByDescending(row => row.Name, StringComparer.Ordinal)
+                .Take(3)
+        )
         {
             try
             {
-                foreach (var line in File.ReadLines(file.FullName))
+                using var reader = new StreamReader(new MemoryStream(ReadRow(row)));
+                while (reader.ReadLine() is { } line)
                     if (SecondBatteryPackRegex().IsMatch(line))
                         return true;
             }
             catch (IOException)
             {
-                // 読み取れないログは飛ばし、最新3件のうち残りのログで判定する。
-                continue;
+                // 使用中のログは飛ばすが、4件目は判定に含めない。
             }
         }
         return false;
@@ -522,6 +603,7 @@ public static partial class BatteryLogStorage
             var archivedRoot = System.IO.Path.Combine(ArchiveRoot, deviceKey);
             var queueRoot = TransferServer.QueuePath(phone);
             var queued = 0;
+            var archive = ArchiveRows(archivedRoot, phone.PhysicalDeviceId, phone.Name).ToArray();
 
             // 単セル端末にも0件の完了マーカーを保存し、次回以降は保管庫を走査しない。
             if (
@@ -529,32 +611,18 @@ public static partial class BatteryLogStorage
                 && (
                     !dualCellOnly
                     || string.Equals(phone.Model, "iPhone19,4", StringComparison.Ordinal)
-                    || HasSecondBatteryPack(archivedRoot)
+                    || HasSecondBatteryPack(archive)
                 )
             )
             {
-                foreach (
-                    var file in Directory.EnumerateFiles(
-                        archivedRoot,
-                        "Analytics-*.ips.ca.synced",
-                        SearchOption.AllDirectories
-                    )
-                )
-                {
-                    var relative = System.IO.Path.GetRelativePath(archivedRoot, file);
-                    var destination = System.IO.Path.Combine(queueRoot, relative);
-                    Directory.CreateDirectory(System.IO.Path.GetDirectoryName(destination)!);
-                    if (!File.Exists(destination))
-                        File.Copy(file, destination);
-                    var forceMarker = destination + ".force-resend";
-                    if (!File.Exists(forceMarker))
-                        File.WriteAllBytes(forceMarker, []);
-                    // スマホ側で自動修復の進捗バナーを表示できるよう、自動修復由来マーカーを付与する
-                    var autoRepairMarker = destination + ".auto-repair";
-                    if (!File.Exists(autoRepairMarker))
-                        File.WriteAllBytes(autoRepairMarker, []);
-                    queued++;
-                }
+                VisitRows(
+                    archive,
+                    (row, bytes) =>
+                    {
+                        QueueLog(QueueDestination(queueRoot, row), bytes, true);
+                        queued++;
+                    }
+                );
             }
 
             Directory.CreateDirectory(StateStore.Root);
@@ -613,39 +681,51 @@ public static partial class BatteryLogStorage
         }
     }
 
-    private static void PruneLocked(Action<string>? audit = null)
+    public static (long CompressedBytes, long RawBytes, int Count) GetArchiveUsage()
     {
-        var archiveDirectory = new DirectoryInfo(ArchiveRoot);
-        if (!archiveDirectory.Exists)
-            return;
-        var cutoff = DateTime.UtcNow.AddMonths(-Math.Clamp(_settings.RetentionMonths, 1, 60));
-        var retained = new List<FileInfo>();
-        long total = 0;
-        foreach (
-            var file in archiveDirectory.EnumerateFiles(
-                "Analytics-*.ips.ca.synced",
-                SearchOption.AllDirectories
-            )
-        )
+        lock (Gate)
         {
-            if (file.LastWriteTimeUtc < cutoff)
-                TryPruneFile(file, audit);
-            else
-            {
-                retained.Add(file);
-                total += file.Length;
-            }
+            var rows = List([]);
+            return (DiskBytes(), rows.Sum(row => row.RawSize), rows.Count);
         }
-        var limit = (long)Math.Clamp(_settings.LimitMB, 100, 100_000) * 1_000_000;
-        if (total <= limit)
-            return;
-        foreach (var file in retained.OrderBy(file => file.LastWriteTimeUtc))
+    }
+
+    private static long DiskBytes() =>
+        !Directory.Exists(ArchiveRoot)
+            ? 0
+            : new DirectoryInfo(ArchiveRoot)
+                .EnumerateFiles("*", SearchOption.AllDirectories)
+                .Where(file =>
+                    file.Name.EndsWith(".mlogpack", StringComparison.OrdinalIgnoreCase)
+                    || file.Name.EndsWith(".ips.ca.synced", StringComparison.OrdinalIgnoreCase)
+                    || file.Name.EndsWith(
+                        ".ips.ca.synced" + BrotliSuffix,
+                        StringComparison.OrdinalIgnoreCase
+                    )
+                )
+                .Sum(file => file.Length);
+
+    private static void PruneLocked()
+    {
+        CleanCache();
+        if (_settings.RetentionMonths > 0)
         {
-            if (total <= limit)
+            var cutoff = DateTime.UtcNow.AddMonths(-Math.Min(_settings.RetentionMonths, 60));
+            Delete(List([]).Where(row => row.StoredAt < cutoff).ToArray());
+        }
+        if (_settings.LimitMB <= 0)
+            return;
+        var limit = (long)_settings.LimitMB * 1_000_000;
+        var size = DiskBytes();
+        if (size <= limit)
+            return;
+        // パック内の寄与率は推定せず、再圧縮後の実サイズを確認してから次を選ぶ。
+        foreach (var row in List([]).OrderBy(row => row.StoredAt))
+        {
+            Delete(new[] { row });
+            size = DiskBytes();
+            if (size <= limit)
                 break;
-            var length = file.Length;
-            if (TryPruneFile(file, audit))
-                total -= length;
         }
     }
 }

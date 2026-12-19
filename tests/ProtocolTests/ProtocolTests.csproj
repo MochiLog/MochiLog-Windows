@@ -18,6 +18,8 @@
     <Compile Include="..\..\src\MochiLog.Windows\Services\LocalDiagnosticsPairing.cs" Link="LocalDiagnosticsPairing.cs" />
     <Compile Include="..\..\src\MochiLog.Windows\Services\TransferServer.cs" Link="TransferServer.cs" />
     <Compile Include="..\..\src\MochiLog.Windows\Services\BatteryLogStorage.cs" Link="BatteryLogStorage.cs" />
+    <Compile Include="..\..\src\MochiLog.Windows\Services\BatteryArchiveFiles.cs" Link="BatteryArchiveFiles.cs" />
+    <Compile Include="..\..\src\MochiLog.Windows\Services\BatteryArchivePacks.cs" Link="BatteryArchivePacks.cs" />
     <Compile Include="..\..\src\MochiLog.Windows\Services\DiagnosticLogViewer.cs" Link="DiagnosticLogViewer.cs" />
     <Compile Include="..\..\src\MochiLog.Windows\Services\SupportLogExport.cs" Link="SupportLogExport.cs" />
     <Compile Include="..\..\src\MochiLog.Windows\Services\DiagnosticLogArchive.cs" Link="DiagnosticLogArchive.cs" />

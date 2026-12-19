@@ -51,6 +51,8 @@ public sealed class UnclassifiedObservation
 public static class StateStore
 {
 #if MOCHILOG_PROTOCOL_TEST
+    // DPAPI のないテスト環境ではペアリング情報をディスクに保存しない。
+    private static byte[]? testState;
     public static string Root { get; } =
         Path.Combine(
             Path.GetTempPath(),
@@ -73,6 +75,12 @@ public static class StateStore
         lock (Gate)
         {
             Directory.CreateDirectory(Root);
+#if MOCHILOG_PROTOCOL_TEST
+            if (!OperatingSystem.IsWindows())
+                return testState is null
+                    ? new CompanionState()
+                    : JsonSerializer.Deserialize<CompanionState>(testState, JsonOptions)!;
+#endif
             if (!File.Exists(FileName))
                 return new CompanionState();
             try
@@ -113,6 +121,13 @@ public static class StateStore
             {
                 Directory.CreateDirectory(Root);
                 var plain = JsonSerializer.SerializeToUtf8Bytes(state, JsonOptions);
+#if MOCHILOG_PROTOCOL_TEST
+                if (!OperatingSystem.IsWindows())
+                {
+                    testState = plain;
+                    return;
+                }
+#endif
                 var encrypted = ProtectedData.Protect(plain, null, DataProtectionScope.CurrentUser);
                 var temporary = FileName + ".new";
                 File.WriteAllBytes(temporary, encrypted);

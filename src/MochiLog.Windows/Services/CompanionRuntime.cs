@@ -107,6 +107,14 @@ public sealed class CompanionRuntime : IDisposable
         {
             try
             {
+                BatteryLogStorage.CompactArchives();
+            }
+            catch (Exception error)
+            {
+                Record("Battery log archive compression failed: " + error.Message);
+            }
+            try
+            {
                 BatteryLogStorage.Prune();
             }
             catch (Exception error)

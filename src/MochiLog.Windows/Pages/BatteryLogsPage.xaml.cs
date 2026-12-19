@@ -14,7 +14,9 @@ public sealed class BatteryLogRow
     public string KindAndDay =>
         (Log.Kind == "Watch" ? "Apple Watch" : "iPhone / iPad") + " · " + Log.LogDay;
     public string SizeText =>
-        Log.Size >= 1_000_000 ? $"{Log.Size / 1_000_000.0:F1} MB" : $"{Log.Size / 1_000.0:F0} KB";
+        Log.RawSize >= 1_000_000
+            ? $"{Log.RawSize / 1_000_000.0:F1} MB"
+            : $"{Log.RawSize / 1_000.0:F0} KB";
     public string Status => UiText.Get(Log.Pending ? "mt_battery_pending" : "mt_battery_saved");
     public Brush StatusBackground { get; }
     public Brush StatusForeground { get; }
@@ -60,7 +62,10 @@ public sealed partial class BatteryLogsPage : Page
         StorageTitle.Text = UiText.Get("mt_battery_storage_policy");
         KeepToggle.Header = UiText.Get("mt_battery_keep_after_send");
         KeepHint.Text = UiText.Get("mt_battery_keep_hint");
-        LimitBox.Header = UiText.Get("mt_battery_limit") + " (MB)";
+        CompressionToggle.Header = UiText.Get("win_archive_compress");
+        OptimizeButton.Content = UiText.Get("win_archive_optimize");
+        ZipButton.Content = UiText.Get("win_archive_zip");
+        LimitBox.Header = UiText.Get("mt_battery_limit");
         MonthsBox.Header = UiText.Get("mt_battery_months");
         SearchBox.PlaceholderText = UiText.Get("mt_battery_search");
         RefreshButton.Content = UiText.Get("mt_015");
@@ -71,8 +76,15 @@ public sealed partial class BatteryLogsPage : Page
         EmptyLogsText.Text = UiText.Get("mt_battery_pending_hint");
         var settings = BatteryLogStorage.Settings;
         KeepToggle.IsOn = settings.KeepAfterDelivery;
-        LimitBox.Value = settings.LimitMB;
-        MonthsBox.Value = settings.RetentionMonths;
+        CompressionToggle.IsOn = settings.CompressionEnabled;
+        OptimizeButton.IsEnabled = settings.CompressionEnabled;
+        SetChoices(LimitBox, [0, 100, 500, 1000, 5000], settings.LimitMB, FormatLimit);
+        SetChoices(
+            MonthsBox,
+            [0, 1, 3, 6, 12, 24],
+            settings.RetentionMonths,
+            value => value.ToString()
+        );
         _ready = true;
         ActualThemeChanged += (_, _) =>
         {
@@ -107,32 +119,72 @@ public sealed partial class BatteryLogsPage : Page
             0.14
         );
         var savedFg = ResolveBrush("CompanionSuccessAccentBrush", Microsoft.UI.Colors.LimeGreen);
-        _all = _all
-            .Select(row => new BatteryLogRow(row.Log, pendingBg, pendingFg, savedBg, savedFg))
+        _all = _all.Select(row => new BatteryLogRow(
+                row.Log,
+                pendingBg,
+                pendingFg,
+                savedBg,
+                savedFg
+            ))
             .ToList();
         ApplySearch();
     }
 
+    private static string FormatLimit(int value) =>
+        value switch
+        {
+            0 => UiText.Get("win_archive_unlimited"),
+            _ when value % 1000 == 0 => $"{value / 1000} GB",
+            _ => $"{value} MB",
+        };
+
+    private static void SetChoices(
+        ComboBox box,
+        int[] choices,
+        int current,
+        Func<int, string> format
+    )
+    {
+        // 過去に数値入力した独自の上限も選択肢として残す。
+        foreach (var value in choices.Append(current).Distinct().Order())
+        {
+            var item = new ComboBoxItem
+            {
+                Content = value == 0 ? UiText.Get("win_archive_unlimited") : format(value),
+                Tag = value,
+            };
+            box.Items.Add(item);
+            if (value == current)
+                box.SelectedItem = item;
+        }
+    }
+
     private void SettingsChanged(object sender, RoutedEventArgs args) => _ = SaveSettingsAsync();
 
-    private void NumberSettingsChanged(NumberBox sender, NumberBoxValueChangedEventArgs args) =>
+    private void PolicyChanged(object sender, SelectionChangedEventArgs args) =>
         _ = SaveSettingsAsync();
 
     /// <summary>設定保存を直列化し、連続操作時に古い値が最新値を上書きしないようにする。</summary>
     private async Task SaveSettingsAsync()
     {
-        if (!_ready || double.IsNaN(LimitBox.Value) || double.IsNaN(MonthsBox.Value))
+        if (
+            !_ready
+            || LimitBox.SelectedItem is not ComboBoxItem { Tag: int limit }
+            || MonthsBox.SelectedItem is not ComboBoxItem { Tag: int months }
+        )
             return;
         var generation = ++_saveGeneration;
         var keep = KeepToggle.IsOn;
-        var limit = (int)LimitBox.Value;
-        var months = (int)MonthsBox.Value;
+        var compress = CompressionToggle.IsOn;
+        OptimizeButton.IsEnabled = false;
         await _saveGate.WaitAsync();
         try
         {
             if (generation != _saveGeneration)
                 return;
-            await Task.Run(() => BatteryLogStorage.UpdateSettings(keep, limit, months));
+            await Task.Run(() => BatteryLogStorage.UpdateSettings(keep, limit, months, compress));
+            if (generation == _saveGeneration)
+                OptimizeButton.IsEnabled = compress && !Optimizing.IsActive;
         }
         catch (Exception error)
         {
@@ -162,16 +214,9 @@ public sealed partial class BatteryLogsPage : Page
                 if (prune)
                     BatteryLogStorage.Prune();
                 var logs = BatteryLogStorage.List(phones);
-                long archived = 0;
-                long pending = 0;
-                foreach (var log in logs)
-                {
-                    if (log.Pending)
-                        pending += log.Size;
-                    else
-                        archived += log.Size;
-                }
-                return (logs, archived, pending, limitMB: BatteryLogStorage.Settings.LimitMB);
+                var usage = BatteryLogStorage.GetArchiveUsage();
+                var pending = logs.Where(log => log.Pending).Sum(log => log.RawSize);
+                return (logs, usage, pending, limitMB: BatteryLogStorage.Settings.LimitMB);
             });
             if (!_loaded || generation != _loadGeneration)
                 return;
@@ -180,10 +225,7 @@ public sealed partial class BatteryLogsPage : Page
                 Microsoft.UI.Colors.Orange,
                 0.14
             );
-            var pendingFg = ResolveBrush(
-                "CompanionWarningAccentBrush",
-                Microsoft.UI.Colors.Orange
-            );
+            var pendingFg = ResolveBrush("CompanionWarningAccentBrush", Microsoft.UI.Colors.Orange);
             var savedBg = ResolveBrush(
                 "CompanionSuccessBadgeBackground",
                 Microsoft.UI.Colors.LimeGreen,
@@ -197,10 +239,20 @@ public sealed partial class BatteryLogsPage : Page
                 .logs.Select(log => new BatteryLogRow(log, pendingBg, pendingFg, savedBg, savedFg))
                 .ToList();
             ApplySearch();
+            var (stored, raw, _) = result.usage;
+            var saved = raw == 0 ? 0 : 100.0 * (raw - stored) / raw;
             UsageText.Text =
-                $"{UiText.Get("mt_battery_archive_usage")}: "
-                + $"{result.archived / 1_000_000.0:F1} / {result.limitMB} MB  ·  "
-                + $"{UiText.Get("mt_battery_pending_usage")}: {result.pending / 1_000_000.0:F1} MB";
+                UiText.Format(
+                    "win_archive_usage",
+                    FormatSize(stored),
+                    FormatSize(raw),
+                    saved,
+                    FormatLimit(result.limitMB)
+                )
+                + Environment.NewLine
+                + UiText.Get("mt_battery_pending_usage")
+                + " · "
+                + FormatSize(result.pending);
         }
         catch (Exception error)
         {
@@ -216,6 +268,15 @@ public sealed partial class BatteryLogsPage : Page
             }
         }
     }
+
+    private static string FormatSize(long bytes) =>
+        bytes switch
+        {
+            >= 1_000_000_000 => $"{bytes / 1_000_000_000.0:F2} GB",
+            >= 1_000_000 => $"{bytes / 1_000_000.0:F2} MB",
+            >= 1_000 => $"{bytes / 1_000.0:F1} KB",
+            _ => $"{bytes} B",
+        };
 
     private void ApplySearch()
     {
@@ -241,16 +302,75 @@ public sealed partial class BatteryLogsPage : Page
         var selected = Selected();
         var phones = _runtime.GetPhonesSnapshot();
         ExportButton.IsEnabled = selected.Length > 0;
+        ZipButton.IsEnabled = selected.Length > 0;
         ResendButton.IsEnabled = selected.Any(row =>
-            !row.Pending
-            && phones.Any(phone => phone.PhysicalDeviceId == row.DeviceId)
+            !row.Pending && phones.Any(phone => phone.PhysicalDeviceId == row.DeviceId)
         );
         DeleteButton.IsEnabled = selected.Any(row => !row.Pending);
     }
 
     private void SearchChanged(object sender, TextChangedEventArgs args) => ApplySearch();
 
-    private void RefreshClicked(object sender, RoutedEventArgs args) => _ = RefreshAsync(prune: true);
+    private void RefreshClicked(object sender, RoutedEventArgs args) =>
+        _ = RefreshAsync(prune: true);
+
+    private async void OptimizeClicked(object sender, RoutedEventArgs args)
+    {
+        OptimizeButton.IsEnabled = false;
+        Optimizing.IsActive = true;
+        StorageNotice.Visibility = Visibility.Collapsed;
+        try
+        {
+            await Task.Run(() =>
+            {
+                BatteryLogStorage.CompactArchives();
+                BatteryLogStorage.Prune();
+            });
+            await RefreshAsync(prune: false);
+            StorageNotice.Text = UiText.Get("win_archive_optimized");
+        }
+        catch (Exception error)
+        {
+            StorageNotice.Text = error.Message;
+        }
+        finally
+        {
+            StorageNotice.Visibility = Visibility.Visible;
+            Optimizing.IsActive = false;
+            OptimizeButton.IsEnabled = CompressionToggle.IsOn;
+        }
+    }
+
+    private async void ExportZipClicked(object sender, RoutedEventArgs args)
+    {
+        var selected = Selected();
+        if (selected.Length == 0)
+            return;
+        try
+        {
+            var picker = new FileSavePicker { SuggestedFileName = "MochiLog" };
+            picker.FileTypeChoices.Add("ZIP", new List<string> { ".zip" });
+            WinRT.Interop.InitializeWithWindow.Initialize(
+                picker,
+                WinRT.Interop.WindowNative.GetWindowHandle(((App)Application.Current).MainWindow)
+            );
+            var file = await picker.PickSaveFileAsync();
+            if (file is null)
+                return;
+            ZipButton.IsEnabled = false;
+            var path = file.Path;
+            await Task.Run(() => BatteryLogStorage.ExportToZip(selected, path));
+            NoticeText.Text = $"{selected.Length} {UiText.Get("mt_battery_exported")}";
+        }
+        catch (Exception error)
+        {
+            NoticeText.Text = error.Message;
+        }
+        finally
+        {
+            SelectionChanged(null!, null!);
+        }
+    }
 
     private async void ExportClicked(object sender, RoutedEventArgs args)
     {
