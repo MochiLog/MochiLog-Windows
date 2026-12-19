@@ -992,6 +992,11 @@ static partial class Program
 
     public static async Task Main(string[] args)
     {
+        if (args is ["--ui-text"])
+        {
+            CheckUiText();
+            return;
+        }
         if (args is ["--guarded-fixture", var kind, var file])
         {
             await GuardedProcessTests.Fixture(kind, file);
@@ -1018,6 +1023,7 @@ static partial class Program
             await ServeLiveSimulator();
             return;
         }
+        CheckUiText();
         SupportSettingsTests.Run();
         CheckArchiveCompression();
         CheckCurrentDiagnostics();

@@ -19,24 +19,26 @@ public static class UiText
         return JsonDocument.Parse(stream);
     }
 
-    private static string Language
+    private static string Language => ResolveLanguage(CultureInfo.CurrentUICulture);
+
+    internal static string ResolveLanguage(CultureInfo culture)
     {
-        get
+        var language = culture.TwoLetterISOLanguageName;
+        if (language == "zh")
         {
-            var culture = CultureInfo.CurrentUICulture;
-            if (culture.TwoLetterISOLanguageName == "zh")
-            {
-                var traditional =
-                    culture.Name.Contains("Hant", StringComparison.OrdinalIgnoreCase)
-                    || culture.Name.EndsWith("-TW", StringComparison.OrdinalIgnoreCase)
-                    || culture.Name.EndsWith("-HK", StringComparison.OrdinalIgnoreCase)
-                    || culture.Name.EndsWith("-MO", StringComparison.OrdinalIgnoreCase);
-                return traditional ? "zh-Hant" : "zh-Hans";
-            }
-            return culture.TwoLetterISOLanguageName is "ja" or "de" or "es" or "fr" or "ko"
-                ? culture.TwoLetterISOLanguageName
-                : "en";
+            var traditional =
+                culture.Name.Contains("Hant", StringComparison.OrdinalIgnoreCase)
+                || culture.Name.EndsWith("-TW", StringComparison.OrdinalIgnoreCase)
+                || culture.Name.EndsWith("-HK", StringComparison.OrdinalIgnoreCase)
+                || culture.Name.EndsWith("-MO", StringComparison.OrdinalIgnoreCase);
+            return traditional ? "zh-Hant" : "zh-Hans";
         }
+        return language switch
+        {
+            "pt" => "pt-BR",
+            "ja" or "de" or "es" or "fr" or "ko" or "vi" or "th" or "tr" => language,
+            _ => "en",
+        };
     }
 
     public static string Get(string key) => Cache.GetOrAdd((Language, key), static pair => Resolve(pair.Language, pair.Key));

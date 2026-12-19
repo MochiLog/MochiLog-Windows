@@ -8,6 +8,7 @@
   </PropertyGroup>
   <ItemGroup>
     <None Include="Fixtures\battery-registry.xml" CopyToOutputDirectory="PreserveNewest" />
+    <None Include="..\..\resources\WindowsStrings.json" Link="resources\WindowsStrings.json" CopyToOutputDirectory="PreserveNewest" />
     <PackageReference Include="BouncyCastle.Cryptography" Version="2.7.0" />
     <PackageReference Include="Makaretu.Dns.Multicast" Version="0.27.0" />
     <PackageReference Include="Microsoft.Win32.SystemEvents" Version="11.0.0" />
