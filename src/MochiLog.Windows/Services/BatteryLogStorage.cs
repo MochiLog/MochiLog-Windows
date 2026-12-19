@@ -1,5 +1,6 @@
 using System.Globalization;
 using System.Text.Json;
+using System.Text.RegularExpressions;
 
 namespace MochiLog_Windows.Services;
 
@@ -26,7 +27,7 @@ public sealed class BatteryStorageSettings
     public int RetentionMonths { get; set; } = 1;
 }
 
-public static class BatteryLogStorage
+public static partial class BatteryLogStorage
 {
     public sealed record VerifiedBatteryReceipt(string Kind, string? Source, string Day);
 
@@ -467,7 +468,46 @@ public static class BatteryLogStorage
     /// 修復対応版モバイルアプリとの初回接続時に、保管庫の過去ログを1回だけ強制再送キューへ投入します。
     /// 完了マーカーが存在する場合は再投入せず、複数回接続されても安全に冪等動作します。
     /// </summary>
-    public static int RequeueArchiveForRepairIfNeeded(PairedPhone phone, string version = "1")
+    public static int RequeueArchiveForRepairIfNeeded(PairedPhone phone, string version = "1") =>
+        RequeueArchiveForRepairIfNeeded(phone, version, dualCellOnly: false);
+
+    /// <summary>片方のセルだけを保存した過去の記録を修復するため、マルチセル端末だけを再送対象にします。</summary>
+    public static int RequeueArchiveForDualCellRepairIfNeeded(PairedPhone phone, string version = "2") =>
+        RequeueArchiveForRepairIfNeeded(phone, version, dualCellOnly: true);
+
+    // 10 などをセル1と誤認しないよう、値の直後が区切り文字か行末の場合だけ一致させる。
+    [GeneratedRegex("\"BatteryPackID\": ?1(?:[,}\\] \\t]|$)")]
+    private static partial Regex SecondBatteryPackRegex();
+
+    private static bool HasSecondBatteryPack(string archivedRoot)
+    {
+        var recentLogs = new DirectoryInfo(archivedRoot)
+            .EnumerateFiles("Analytics-*.ips.ca.synced", SearchOption.AllDirectories)
+            .OrderByDescending(file => file.LastWriteTimeUtc)
+            .ThenByDescending(file => file.Name, StringComparer.Ordinal)
+            .Take(3);
+        foreach (var file in recentLogs)
+        {
+            try
+            {
+                foreach (var line in File.ReadLines(file.FullName))
+                    if (SecondBatteryPackRegex().IsMatch(line))
+                        return true;
+            }
+            catch (IOException)
+            {
+                // 読み取れないログは飛ばし、最新3件のうち残りのログで判定する。
+                continue;
+            }
+        }
+        return false;
+    }
+
+    private static int RequeueArchiveForRepairIfNeeded(
+        PairedPhone phone,
+        string version,
+        bool dualCellOnly
+    )
     {
         lock (Gate)
         {
@@ -483,7 +523,15 @@ public static class BatteryLogStorage
             var queueRoot = TransferServer.QueuePath(phone);
             var queued = 0;
 
-            if (Directory.Exists(archivedRoot))
+            // 単セル端末にも0件の完了マーカーを保存し、次回以降は保管庫を走査しない。
+            if (
+                Directory.Exists(archivedRoot)
+                && (
+                    !dualCellOnly
+                    || string.Equals(phone.Model, "iPhone19,4", StringComparison.Ordinal)
+                    || HasSecondBatteryPack(archivedRoot)
+                )
+            )
             {
                 foreach (
                     var file in Directory.EnumerateFiles(

@@ -8,7 +8,7 @@ using MochiLog_Windows.Services;
 using Org.BouncyCastle.Crypto.Parameters;
 using Org.BouncyCastle.Security;
 
-static class Program
+static partial class Program
 {
     private static int _serverPort;
 
@@ -78,6 +78,41 @@ static class Program
         catch (OperationCanceledException) { }
         Console.WriteLine(
             "PASS: slow progressing transfer, idle stall timeout and shutdown cancellation"
+        );
+    }
+
+    private static Task<byte[]> ExchangeSecureAsync(
+        Guid hostId,
+        PairedPhone peer,
+        Guid nonce,
+        Dictionary<string, string> fields
+    )
+    {
+        var at = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+        var plain = JsonSerializer.SerializeToUtf8Bytes(fields);
+        var iv = RandomNumberGenerator.GetBytes(12);
+        var cipher = new byte[plain.Length];
+        var tag = new byte[16];
+        using (var aes = new AesGcm(peer.Secret, 16))
+            aes.Encrypt(
+                iv,
+                plain,
+                cipher,
+                tag,
+                Encoding.UTF8.GetBytes(
+                    $"v3|request|{Upper(hostId)}|{Upper(peer.PhysicalDeviceId)}|{Upper(nonce)}|{at}"
+                )
+            );
+        return ExchangeAsync(
+            new
+            {
+                version = "3",
+                hostID = Upper(hostId),
+                physicalDeviceID = Upper(peer.PhysicalDeviceId),
+                nonce = Upper(nonce),
+                issuedAt = at,
+                box = Convert.ToBase64String(iv.Concat(cipher).Concat(tag).ToArray()),
+            }
         );
     }
 
@@ -177,32 +212,7 @@ static class Program
                     )
                 );
             }
-            var at = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
-            var plain = JsonSerializer.SerializeToUtf8Bytes(fields);
-            var iv = RandomNumberGenerator.GetBytes(12);
-            var cipher = new byte[plain.Length];
-            var tag = new byte[16];
-            using (var aes = new AesGcm(peer.Secret, 16))
-                aes.Encrypt(
-                    iv,
-                    plain,
-                    cipher,
-                    tag,
-                    Encoding.UTF8.GetBytes(
-                        $"v3|request|{Upper(state.HostId)}|{Upper(peer.PhysicalDeviceId)}|{Upper(nonce)}|{at}"
-                    )
-                );
-            var response = await ExchangeAsync(
-                new
-                {
-                    version = "3",
-                    hostID = Upper(state.HostId),
-                    physicalDeviceID = Upper(peer.PhysicalDeviceId),
-                    nonce = Upper(nonce),
-                    issuedAt = at,
-                    box = Convert.ToBase64String(iv.Concat(cipher).Concat(tag).ToArray()),
-                }
-            );
+            var response = await ExchangeSecureAsync(state.HostId, peer, nonce, fields);
             if (deny)
             {
                 Check(response.Length == 0, "Unauthorized current values returned");
@@ -1000,6 +1010,7 @@ static class Program
         await GuardedProcessTests.Run();
         await CheckSlowTransfer();
         await CheckCloudSharing();
+        await CheckDualCellRepair();
         CheckArchiveRetries();
         CheckArchiveExchange();
         CheckBatteryLogStorage();
@@ -1601,6 +1612,8 @@ static class Program
         Check(
             acceptedPause.Name.Length == 0
                 && pauseAck.GetProperty("type").GetString() == "daily-pause-ack"
+                && pauseAck.GetProperty("dualCellRepairVersion").GetString() == "1"
+                && pauseAck.GetProperty("reimportRepairVersion").GetString() == "1"
                 && pauseAck.GetProperty("until").GetString() == pauseUntil
                 && StateStore.Load().Phones[0].AutomaticPauseUntil is not null,
             "Authenticated pause was not acknowledged and persisted."
@@ -1635,9 +1648,11 @@ static class Program
             physical,
             resumeNonce
         );
+        var resumeAck = JsonDocument.Parse(resumed.Content).RootElement;
         Check(
-            JsonDocument.Parse(resumed.Content).RootElement.GetProperty("type").GetString()
-                == "daily-resume-ack"
+            resumeAck.GetProperty("type").GetString() == "daily-resume-ack"
+                && resumeAck.GetProperty("dualCellRepairVersion").GetString() == "1"
+                && resumeAck.GetProperty("reimportRepairVersion").GetString() == "1"
                 && StateStore.Load().Phones[0].AutomaticPauseUntil is null,
             "Authenticated resume did not clear the collection pause."
         );

@@ -1074,6 +1074,7 @@ public sealed partial class TransferServer : IDisposable
                         type = "daily-resume-ack",
                         cloudSharingVersion = "1",
                         reimportRepairVersion = "1",
+                        dualCellRepairVersion = "1",
                     }
                 );
                 return EncryptControl(phone.Secret, hostId, physicalId, nonce, control);
@@ -1091,6 +1092,24 @@ public sealed partial class TransferServer : IDisposable
                 catch (Exception error) when (error is IOException or UnauthorizedAccessException)
                 {
                     StatusChanged?.Invoke("Archive repair deferred: " + error.Message);
+                }
+            }
+            if (secure && Get(request, "dualCellRepairVersion") == "1")
+            {
+                try
+                {
+                    var repairQueued = BatteryLogStorage.RequeueArchiveForDualCellRepairIfNeeded(
+                        phone,
+                        "2"
+                    );
+                    if (repairQueued > 0)
+                        StatusChanged?.Invoke(
+                            $"{phone.Name}: queued {repairQueued} archived log(s) for automatic dual-cell repair"
+                        );
+                }
+                catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+                {
+                    StatusChanged?.Invoke("Dual-cell archive repair deferred: " + error.Message);
                 }
             }
             var hasPendingBeforePause = Directory.Exists(QueuePath(phone))
@@ -1136,6 +1155,7 @@ public sealed partial class TransferServer : IDisposable
                         type = "daily-pause-ack",
                         cloudSharingVersion = "1",
                         reimportRepairVersion = "1",
+                        dualCellRepairVersion = "1",
                         until = untilText,
                     }
                 );
@@ -1451,6 +1471,7 @@ public sealed partial class TransferServer : IDisposable
             return content;
         json["cloudSharingVersion"] = "1";
         json["reimportRepairVersion"] = "1";
+        json["dualCellRepairVersion"] = "1";
         return JsonSerializer.SerializeToUtf8Bytes(json);
     }
 
