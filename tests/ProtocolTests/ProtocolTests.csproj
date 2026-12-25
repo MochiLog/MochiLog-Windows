@@ -11,8 +11,8 @@
     <None Include="..\..\resources\WindowsStrings.json" Link="resources\WindowsStrings.json" CopyToOutputDirectory="PreserveNewest" />
     <PackageReference Include="BouncyCastle.Cryptography" Version="2.7.0" />
     <PackageReference Include="Makaretu.Dns.Multicast" Version="0.27.0" />
-    <PackageReference Include="Microsoft.Win32.SystemEvents" Version="11.0.0" />
-    <PackageReference Include="System.Security.Cryptography.ProtectedData" Version="11.0.0" />
+    <PackageReference Include="Microsoft.Win32.SystemEvents" Version="11.0.1" />
+    <PackageReference Include="System.Security.Cryptography.ProtectedData" Version="11.0.1" />
     <Compile Include="..\..\src\MochiLog.Windows\Services\TransferWriteLoop.cs" Link="TransferWriteLoop.cs" />
     <Compile Include="..\..\src\MochiLog.Windows\Services\CloudLogSharing.cs" Link="CloudLogSharing.cs" />
     <Compile Include="..\..\src\MochiLog.Windows\Services\CompanionState.cs" Link="CompanionState.cs" />
