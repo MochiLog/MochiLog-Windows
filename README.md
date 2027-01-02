@@ -1,5 +1,9 @@
 # MochiLog Windows
 
+[![GitHub stars](https://img.shields.io/github/stars/MochiLog/MochiLog-Windows?style=flat-square&color=e0a500)](https://github.com/MochiLog/MochiLog-Windows/stargazers)
+[![GitHub release downloads](https://img.shields.io/github/downloads/MochiLog/MochiLog-Windows/total?style=flat-square&color=007ec6)](https://github.com/MochiLog/MochiLog-Windows/releases)
+[![GitHub release](https://img.shields.io/github/v/release/MochiLog/MochiLog-Windows?style=flat-square&color=2da44e)](https://github.com/MochiLog/MochiLog-Windows/releases/latest)
+
 **PCにログを集めて、iPhone・iPadでバッテリーの変化を記録。**
 
 MochiLog Windowsは、iPhone・iPadのバッテリー解析ログを収集し、スマホ版MochiLogへ暗号化して転送するコンパニオンアプリです。Apple Watchのログがペアリング先のiPhoneに保存されている場合は、それも収集できます。
